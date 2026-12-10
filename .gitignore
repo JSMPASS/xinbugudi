@@ -1,0 +1,21 @@
+# 运行产物（含游戏截图/账号信息，绝不提交）
+_runs/
+**/_runs/
+*.log
+
+# 个人配置
+窗口位置.json
+keybinds.json
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 打包产物
+*.zip
+
+# 系统
+Thumbs.db
+desktop.ini
+.DS_Store
