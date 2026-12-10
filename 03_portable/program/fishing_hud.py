@@ -108,6 +108,7 @@ import detect_actions as acts
 PICKUP = {'th': None, 'worker': None}
 import screen
 import rarity_util as rar
+import rarity_table as rtab
 
 CORNER = screen.box((2300, 1230, 2500, 1400))
 PAD = 40
@@ -1853,6 +1854,8 @@ def read_harvest_async(img, shot, hud):
             while best_w < 350 and time.time() < deadline:
                 time.sleep(0.12)
                 try:
+                    if foreground_exe().lower() != CONFIG['target_exe'].lower():
+                        continue          # 游戏不在前台就别抓，否则会认到桌面文字
                     im2 = grab()
                 except Exception:
                     break
@@ -1867,7 +1870,7 @@ def read_harvest_async(img, shot, hud):
             return
         text = (text or '').strip()
         if text:
-            tier = rar.tier_of(text)      # 按名字查品质表，不依赖卡片颜色
+            tier = rtab.tier_of(text)      # 按名字查品质表，不依赖卡片颜色
             bgr, info = (0, 0, 0), {}
             try:
                 lines = ocr_util.ocr_lines(best_img, BL)
@@ -1876,8 +1879,8 @@ def read_harvest_async(img, shot, hud):
                 log_event('收获', '判色失败: %s' % e)
             tally_add(tier, text)
             log_event('收获', '%s ［%s］（置信度 %.2f，卡片 %s）'
-                      % (text, rar.label(tier), score, shot))
-            hud.detail = '获得：%s（%s）' % (text, rar.label(tier))
+                      % (text, rtab.label(tier), score, shot))
+            hud.detail = '获得：%s（%s）' % (text, rtab.label(tier))
         else:
             log_event('收获', '没认出文字（卡片 %s）' % shot)
             hud.detail = '获得物品（未识别），见卡片 %s' % shot
@@ -2300,7 +2303,7 @@ def tally_digest():
         grp = [r for r in rows if r[0] == tier]
         if not grp:
             continue
-        lines.append('【%s】' % rar.tier_name(tier))
+        lines.append('【%s】' % rtab.label(tier))
         for _, name, cnt in grp:
             lines.append('  %-16s x%d' % (name, cnt))
     lines.append('')
@@ -2379,14 +2382,14 @@ class TallyWindow:
             last_tier = None
             for tier, name, cnt in rows[self.scroll:self.scroll + 9]:
                 if tier != last_tier:
-                    self._text(hdc, 12, y, 120, 18, '【%s】' % rar.label(tier),
-                               self.font_s, rar.colorref(tier))
+                    self._text(hdc, 12, y, 120, 18, '【%s】' % rtab.label(tier),
+                               self.font_s, rtab.colorref(tier))
                     last_tier = tier
                     y += 22
                 self._text(hdc, 26, y, self.w - 90, 22, name, self.font,
-                           rar.colorref(tier))
+                           rtab.colorref(tier))
                 self._text(hdc, self.w - 70, y, 50, 22, 'x%d' % cnt, self.font,
-                           rar.colorref(tier))
+                           rtab.colorref(tier))
                 y += 24
                 if y > self.h - 40:
                     break
