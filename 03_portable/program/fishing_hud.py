@@ -1550,10 +1550,13 @@ class Worker(threading.Thread):
                 cv2.imencode('.jpg', bl_crop(after))[1].tofile(
                     os.path.join(d, f'bl_{ts}_after.jpg'))
             with open(os.path.join(d, 'catch.log'), 'a', encoding='utf-8') as f:
-                f.write(f'{ts} 变化={best:.4f}\n')
+                f.write(f'{ts} 变化={best:.4f} 白字={getattr(self, "_best_text", 0)}\n')
         except Exception:
             pass
-        return best >= CATCH_TH, best
+        # 卡片白字量才是最可靠的"上鱼"证据：卡片一出现白字就上千，
+        # 而"左侧变化比"会被云/水波干扰（实测真上鱼 0.18 被误判成没上鱼）。
+        txt = getattr(self, '_best_text', 0)
+        return (txt >= 350) or (best >= CATCH_TH), best, txt
 
     def is_reel(self, img):
         """右下角是否处于"收线轮"状态（即正在搏鱼）。"""
@@ -1672,18 +1675,18 @@ class Worker(threading.Thread):
                             dbg_log.close()
                             dbg_log = None
                         if base_bl is not None:
-                            caught, ratio = self.watch_catch(base_bl)
+                            caught, ratio, txt = self.watch_catch(base_bl)
                             img_frame = _LAST_FRAME
                             if caught:
                                 caught_total += 1
                                 shot = save_harvest(img_frame)
                                 read_harvest_async(img_frame, shot, self.hud)
-                                log_event('钓鱼', '上鱼！累计 %d 条（卡片 %s）'
-                                          % (caught_total, shot))
+                                log_event('钓鱼', '上鱼！累计 %d 条（变化 %.1f%%，白字 %d，卡片 %s）'
+                                          % (caught_total, ratio * 100, txt, shot))
                                 self.hud.set(status=f'上鱼！累计 {caught_total} 条',
                                              detail='正在识别获得物品…')
                             else:
-                                log_event('钓鱼', '没上鱼（左侧卡片变化 %.1f%%）' % (ratio * 100))
+                                log_event('钓鱼', '没上鱼（卡片变化 %.1f%%，白字 %d）' % (ratio * 100, txt))
                                 self.hud.set(status='没上鱼',
                                              detail=f'左侧变化 {ratio:.1%}；等下一竿')
                         base_bl = None
