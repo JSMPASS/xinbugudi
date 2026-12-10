@@ -17,6 +17,7 @@ import ctypes.wintypes as wt
 import json
 import os
 import sys
+import subprocess
 import threading
 import time
 
@@ -1025,8 +1026,8 @@ class Hud:
 
         # 标题栏按钮必须保留：不画它们，那片区域会被当成标题栏，
         # 点击变成拖动窗口 —— 面板一开就"点不动"（2026-12-10 实测）
-        for name, label in (('tally', '统计'), ('log', '日志'), ('quit', '退出'), ('fold', '收起')):
-            _off = {'fold': 62, 'quit': 122, 'log': 182, 'tally': 242}[name]
+        for name, label in (('update', '更新'), ('tally', '统计'), ('log', '日志'), ('quit', '退出'), ('fold', '收起')):
+            _off = {'fold': 62, 'quit': 122, 'log': 182, 'tally': 242, 'update': 302}[name]
             rx = self.w - _off
             rect = (rx, 5, 56, 22)
             round_fill(hdc, rect[0], rect[1], rect[2], rect[3], 6, BTN_ALT)
@@ -1147,8 +1148,8 @@ class Hud:
             _trace('paint: 普通 h=%d bind=%s' % (self.h, self.bind_mode))
 
             # 标题栏：统计 / 日志 / 退出 / 收起
-            for name, label in (('tally', '统计'), ('log', '日志'), ('quit', '退出'), ('fold', '收起')):
-                rx = self.w - {'fold': 62, 'quit': 122, 'log': 182, 'tally': 242}[name]
+            for name, label in (('update', '更新'), ('tally', '统计'), ('log', '日志'), ('quit', '退出'), ('fold', '收起')):
+                rx = self.w - {'fold': 62, 'quit': 122, 'log': 182, 'tally': 242, 'update': 302}[name]
                 rect = (rx, 5, 56, 22)
                 round_fill(hdc, rect[0], rect[1], rect[2], rect[3], 6, BTN_ALT)
                 self._text(hdc, rect[0] + 10, rect[1] + 2, 44, 18, label, self.font_s, 0xFFFFFF)
@@ -1258,6 +1259,11 @@ class Hud:
                         open_logs()
                     except Exception as e:
                         self.set(detail='打开日志失败: %s' % e)
+                elif name == 'update':
+                    try:
+                        open_update(self)
+                    except Exception as e:
+                        self.set(detail='打开更新窗失败: %s' % e)
                 elif name == 'tally':
                     log_event('系统', '统计: 命中按钮')
                     try:
@@ -2461,6 +2467,222 @@ def open_tally(hud):
         user32.ShowWindow(_TALLY_WIN.hwnd, SW_SHOW)
         user32.SetForegroundWindow(_TALLY_WIN.hwnd)
     return _TALLY_WIN
+
+
+
+# ================= 远程更新 =================
+UPD = {'running': False, 'done': 0, 'total': 0, 'speed': 0.0,
+       'msg': '点「检查更新」开始', 'state': 'idle', 'new_sha': ''}
+
+
+def _gh_api(path):
+    import urllib.request
+    import json
+    url = 'https://api.github.com/repos/JSMPASS/xinbugudi/%s' % path
+    req = urllib.request.Request(url, headers={'User-Agent': 'pph-updater'})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode('utf-8'))
+
+
+def _blob_sha(data):
+    import hashlib
+    h = hashlib.sha1()
+    h.update(b'blob %d\0' % len(data))
+    h.update(data)
+    return h.hexdigest()
+
+
+def update_worker(hud):
+    """后台线程：比对 SHA → 只下载变化的文件 → 重启。"""
+    import shutil
+    import urllib.request
+    UPD.update({'running': True, 'done': 0, 'total': 0, 'speed': 0.0,
+                'state': 'check', 'msg': '正在检查远端版本…'})
+    try:
+        head = _gh_api('commits/main')
+        sha = head['sha']
+        UPD['new_sha'] = sha
+        nodes = _gh_api('git/trees/main?recursive=1').get('tree', [])
+    except Exception as e:
+        UPD.update({'running': False, 'state': 'error', 'msg': '连不上 GitHub：%s' % e})
+        return
+
+    ver_file = os.path.join(HERE, 'version.txt')
+    cur = ''
+    if os.path.exists(ver_file):
+        cur = io.open(ver_file, encoding='utf-8').read().strip()
+    if cur == sha:
+        UPD.update({'running': False, 'state': 'latest',
+                    'msg': '已是最新（%s）' % sha[:8]})
+        return
+
+    root = os.path.dirname(HERE)
+    todo = []
+    for n in nodes:
+        p = n.get('path', '')
+        if n.get('type') != 'blob' or not p.startswith('00_program/'):
+            continue
+        if p.lower().endswith('.onnx') or n.get('size', 0) > 6 * 1048576:
+            continue
+        rel = p[len('00_program/'):]
+        local = os.path.join(HERE, rel.replace('/', os.sep))
+        if os.path.exists(local):
+            with open(local, 'rb') as f:
+                if _blob_sha(f.read()) == n['sha']:
+                    continue
+        todo.append((p, rel, n.get('size', 0)))
+
+    if not todo:
+        io.open(ver_file, 'w', encoding='utf-8').write(sha)
+        UPD.update({'running': False, 'state': 'latest', 'msg': '内容已是最新'})
+        return
+
+    total = max(1, sum(sz for _, _, sz in todo))
+    UPD.update({'total': total, 'done': 0, 'state': 'download',
+                'msg': '下载 %d 个文件…' % len(todo)})
+    t0 = time.time()
+    got = 0
+    for p, rel, sz in todo:
+        try:
+            url = 'https://raw.githubusercontent.com/JSMPASS/xinbugudi/main/' + p
+            req = urllib.request.Request(url, headers={'User-Agent': 'pph-updater'})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                data = r.read()
+        except Exception:
+            continue
+        for d in ('00_program', os.path.join('03_portable', 'program')):
+            dst_dir = os.path.join(root, d, os.path.dirname(rel))
+            if not os.path.isdir(dst_dir):
+                continue
+            with open(os.path.join(dst_dir, os.path.basename(rel)), 'wb') as f:
+                f.write(data)
+        got += 1
+        UPD['done'] = UPD.get('done', 0) + len(data)
+        el = max(0.001, time.time() - t0)
+        UPD['speed'] = UPD['done'] / el
+        UPD['msg'] = '已更新 %d/%d：%s' % (got, len(todo), rel)
+    io.open(ver_file, 'w', encoding='utf-8').write(sha)
+    UPD.update({'done': total, 'running': False, 'state': 'done',
+                'msg': '更新完成（%d 个文件），3 秒后自动重启' % got})
+    time.sleep(3)
+    try:
+        subprocess.Popen([sys.executable, os.path.join(HERE, 'fishing_hud.py')])
+    except Exception:
+        pass
+    os._exit(0)
+
+
+class UpdateWindow:
+    """更新进度窗：状态 + 进度条 + 速度。"""
+
+    W, H = 430, 150
+
+    def __init__(self, hud, x=1000, y=260):
+        self.hud = hud
+        self.w, self.h = self.W, self.H
+        self.x, self.y = x, y
+        self.font = u32(gdi32.CreateFontW(-15, 0, 0, 0, 500, 0, 0, 0, 134, 0, 0, 0, 0, 'Microsoft YaHei'))
+        self.font_s = u32(gdi32.CreateFontW(-13, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 0, 0, 'Microsoft YaHei'))
+        self._proc = WNDPROC(self._wndproc)
+        self._create()
+
+    def _create(self):
+        hinst = ctypes.windll.kernel32.GetModuleHandleW(None)
+        cls = WNDCLASSW()
+        cls.lpfnWndProc = self._proc
+        cls.hInstance = hinst
+        cls.lpszClassName = 'FishingUpdate'
+        cls.hCursor = user32.LoadCursorW(None, 32512)
+        cls.hbrBackground = u32(gdi32.CreateSolidBrush(COLORKEY))
+        user32.RegisterClassW(ctypes.byref(cls))
+        self.hwnd = user32.CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            'FishingUpdate', '更新', WS_POPUP | WS_VISIBLE,
+            self.x, self.y, self.w, self.h, None, None, hinst, None)
+        user32.SetLayeredWindowAttributes(self.hwnd, COLORKEY, 242,
+                                          LWA_COLORKEY | LWA_ALPHA)
+        user32.ShowWindow(self.hwnd, SW_SHOW)
+        user32.SetTimer(self.hwnd, 7, 150, None)
+
+    def _text(self, hdc, x, y, w, h, s, font, color):
+        r = RECT(x, y, x + w, y + h)
+        gdi32.SetTextColor(hdc, color)
+        gdi32.SelectObject(hdc, font)
+        user32.DrawTextW(hdc, s, -1, ctypes.byref(r),
+                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
+
+    def _paint(self, hwnd):
+        ps = PAINTSTRUCT()
+        user32.BeginPaint(hwnd, ctypes.byref(ps))
+        mem = gdi32.CreateCompatibleDC(ps.hdc)
+        bmp = gdi32.CreateCompatibleBitmap(ps.hdc, self.w, self.h)
+        old = gdi32.SelectObject(mem, bmp)
+        hdc = mem
+        try:
+            round_fill(hdc, 0, 0, self.w, self.h, 12, PANEL_BG)
+            gdi32.SetBkMode(hdc, TRANSPARENT)
+            self._text(hdc, 12, 6, 260, 26, '远程更新', self.font, TEXT_MAIN)
+
+            bar_x, bar_y, bar_w, bar_h = 14, 60, self.w - 28, 16
+            round_fill(hdc, bar_x, bar_y, bar_w, bar_h, 8, 0x2A2A2A)
+            total = max(1, UPD.get('total', 0))
+            frac = min(1.0, UPD.get('done', 0) / float(total)) if total else 0.0
+            if frac > 0:
+                round_fill(hdc, bar_x, bar_y, max(4, int(bar_w * frac)), bar_h, 8, BTN_OK)
+            pct = '%.0f%%' % (frac * 100)
+            self._text(hdc, bar_x + bar_w - 54, bar_y - 2, 50, 20, pct,
+                       self.font_s, TEXT_MAIN)
+
+            self._text(hdc, 14, 82, self.w - 28, 20, UPD.get('msg', ''), self.font_s,
+                       TEXT_DIM)
+            sp = UPD.get('speed', 0)
+            if sp > 0:
+                s = ('%.1f MB/s' % (sp / 1048576.0)) if sp > 1048576 else ('%.0f KB/s' % (sp / 1024))
+                self._text(hdc, 14, 104, self.w - 28, 20,
+                           '速度 %s ｜ 已下载 %.1f KB' % (s, UPD.get('done', 0) / 1024.0),
+                           self.font_s, TEXT_DIM)
+            gdi32.BitBlt(ps.hdc, 0, 0, self.w, self.h, mem, 0, 0, SRCCOPY)
+        finally:
+            gdi32.SelectObject(mem, old)
+            gdi32.DeleteObject(bmp)
+            gdi32.DeleteDC(mem)
+            user32.EndPaint(hwnd, ctypes.byref(ps))
+
+    def _wndproc(self, hwnd, msg, wp, lp):
+        if msg == WM_PAINT:
+            self._paint(hwnd)
+            return 0
+        if msg == WM_TIMER:
+            user32.InvalidateRect(hwnd, None, False)
+            return 0
+        if msg == WM_NCHITTEST:
+            sx, sy = lp & 0xFFFF, (lp >> 16) & 0xFFFF
+            if sx > 0x7FFF:
+                sx -= 0x10000
+            if sy > 0x7FFF:
+                sy -= 0x10000
+            r = RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(r))
+            cx, cy = sx - r.left, sy - r.top
+            if 6 <= cx <= 42 and 4 <= cy <= 30:
+                return HTCAPTION
+            return HTCLIENT
+        return user32.DefWindowProcW(hwnd, msg, wp, lp)
+
+
+_UPD_WIN = None
+
+
+def open_update(hud):
+    """打开更新窗并开始检查（若已在跑就只显示）。"""
+    global _UPD_WIN
+    if _UPD_WIN is None or not user32.IsWindow(_UPD_WIN.hwnd):
+        _UPD_WIN = UpdateWindow(hud)
+    else:
+        user32.ShowWindow(_UPD_WIN.hwnd, SW_SHOW)
+    if not UPD.get('running'):
+        threading.Thread(target=update_worker, args=(hud,), daemon=True).start()
+    return _UPD_WIN
 
 
 def say(msg):
