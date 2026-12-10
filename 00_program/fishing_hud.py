@@ -604,7 +604,13 @@ class CatchMonitor(threading.Thread):
             except Exception:
                 time.sleep(0.3)
                 continue
-            ok, pos, score = self.finder(img)
+            # 只在中段找徽标：实测出现位置 y≈520/664，都落在 15%~85% 内，
+            # 面积减到 70%，模板匹配从 106ms 降到约 70ms
+            _y0 = int(img.shape[0] * 0.15)
+            _y1 = int(img.shape[0] * 0.85)
+            ok, pos, score = self.finder(img[_y0:_y1])
+            if ok and pos:
+                pos = (pos[0], pos[1] + _y0)
             now = time.time()
             if not ok:
                 # 每 2 秒记一次当前最高分，判断是"没认出来"还是"根本没在跑"
@@ -1652,9 +1658,11 @@ class Worker(threading.Thread):
                     focus_game()
                 elif not focus_game():
                     release()
-                    self.hud.set(detail='游戏不在前台')
-                    log_event('钓鱼', '停手：游戏不在前台')
-                    time.sleep(0.5)
+                    self.hud.set(detail='已暂停：游戏不在前台，切回来自动继续')
+                    if time.time() - getattr(self, '_pause_log', 0) > 5:
+                        self._pause_log = time.time()
+                        log_event('钓鱼', '暂停：游戏不在前台（切回自动继续）')
+                    time.sleep(0.2)      # 0.5→0.2，切回来更快接上
                     continue
 
             # 玩家自己在按（按住左键瞄准蓄力、或在走 W/A/S/D）时，一律不碰输入设备
