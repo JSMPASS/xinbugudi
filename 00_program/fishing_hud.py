@@ -2510,10 +2510,10 @@ def update_worker(hud):
     ver_file = os.path.join(HERE, 'version.txt')
     cur = ''
     if os.path.exists(ver_file):
-        cur = io.open(ver_file, encoding='utf-8').read().strip()
+        cur = open(ver_file, encoding='utf-8').read().strip()
     if cur == sha:
         UPD.update({'running': False, 'state': 'latest',
-                    'msg': '已是最新（%s）' % sha[:8]})
+                    'msg': '已经是最新版本（%s）' % sha[:8]})
         return
 
     root = os.path.dirname(HERE)
@@ -2533,8 +2533,8 @@ def update_worker(hud):
         todo.append((p, rel, n.get('size', 0)))
 
     if not todo:
-        io.open(ver_file, 'w', encoding='utf-8').write(sha)
-        UPD.update({'running': False, 'state': 'latest', 'msg': '内容已是最新'})
+        open(ver_file, 'w', encoding='utf-8').write(sha)
+        UPD.update({'running': False, 'state': 'latest', 'msg': '已经是最新版本（%s）' % sha[:8]})
         return
 
     total = max(1, sum(sz for _, _, sz in todo))
@@ -2561,14 +2561,31 @@ def update_worker(hud):
         el = max(0.001, time.time() - t0)
         UPD['speed'] = UPD['done'] / el
         UPD['msg'] = '已更新 %d/%d：%s' % (got, len(todo), rel)
-    io.open(ver_file, 'w', encoding='utf-8').write(sha)
+    open(ver_file, 'w', encoding='utf-8').write(sha)
     UPD.update({'done': total, 'running': False, 'state': 'done',
                 'msg': '更新完成（%d 个文件），3 秒后自动重启' % got})
     time.sleep(3)
+    # 重启：用当前解释器拉起脚本；失败再退回 pythonw.exe
+    script = os.path.join(HERE, 'fishing_hud.py')
+    started = False
     try:
-        subprocess.Popen([sys.executable, os.path.join(HERE, 'fishing_hud.py')])
+        import subprocess as _sp
+        _sp.Popen([sys.executable, script])
+        started = True
     except Exception:
-        pass
+        try:
+            import subprocess as _sp
+            _d = os.path.dirname(sys.executable)
+            cand = os.path.join(_d, 'pythonw.exe')
+            if not os.path.exists(cand):
+                cand = os.path.join(_d, 'python.exe')
+            _sp.Popen([cand, script])
+            started = True
+        except Exception:
+            pass
+    UPD['msg'] = ('更新完成，正在重启…' if started
+                  else '更新完成，请手动重新打开程序')
+    time.sleep(1.5)
     os._exit(0)
 
 
@@ -2633,8 +2650,13 @@ class UpdateWindow:
             self._text(hdc, bar_x + bar_w - 54, bar_y - 2, 50, 20, pct,
                        self.font_s, TEXT_MAIN)
 
-            self._text(hdc, 14, 82, self.w - 28, 20, UPD.get('msg', ''), self.font_s,
-                       TEXT_DIM)
+            if UPD.get('state') == 'latest':
+                # 已经是最新版本：绿色大字，比进度条更醒目
+                self._text(hdc, 14, 62, self.w - 28, 26,
+                           '✔ ' + UPD.get('msg', ''), self.font, 0x7CD67C)
+            else:
+                self._text(hdc, 14, 82, self.w - 28, 20, UPD.get('msg', ''), self.font_s,
+                           TEXT_DIM)
             sp = UPD.get('speed', 0)
             if sp > 0:
                 s = ('%.1f MB/s' % (sp / 1048576.0)) if sp > 1048576 else ('%.0f KB/s' % (sp / 1024))
