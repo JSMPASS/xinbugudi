@@ -243,6 +243,15 @@ def grab():
     return cv2.cvtColor(np.array(shot), cv2.COLOR_BGRA2BGR)
 
 
+def grab_rect(x1, y1, x2, y2):
+    """只抓屏幕上的一块区域（全屏 47ms → 局部 3~5ms）。"""
+    mon = _sct.monitors[1]
+    box = {'left': mon['left'] + int(x1), 'top': mon['top'] + int(y1),
+           'width': max(1, int(x2 - x1)), 'height': max(1, int(y2 - y1))}
+    shot = _sct.grab(box)
+    return cv2.cvtColor(np.array(shot), cv2.COLOR_BGRA2BGR)
+
+
 def load_tpl(name):
     p = os.path.join(TPL_DIR, name)
     img = cv2.imdecode(np.fromfile(p, np.uint8), cv2.IMREAD_COLOR)
