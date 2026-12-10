@@ -619,7 +619,7 @@ class CatchMonitor(threading.Thread):
                 # 先排除"堆肥完成"那枚金圆（内含对勾）——它长得像捕捉/赶海标记，
                 # 实测会被误点，点完什么都不发生还占掉冷却。
                 try:
-                    bad, _, bad_s = acts.find_compost_badge(img)
+                    bad, _, bad_s = acts.find_compost_badge(img, roi=(pos[0], pos[1], 90, 90))
                     if bad and bad_s >= score - 0.02:
                         if now - getattr(self, '_skip_log', 0) > 3.0:
                             self._skip_log = now

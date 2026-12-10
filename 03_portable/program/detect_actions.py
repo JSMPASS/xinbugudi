@@ -89,7 +89,7 @@ def find_catch_badge(img, th=CATCH_TH):
 _compost = None
 
 
-def find_compost_badge(img, th=0.72):
+def find_compost_badge(img, th=0.72, roi=None):
     """堆肥完成的金圆（内含对勾）——它不是捕捉/赶海标记，必须排除。
 
     实测这枚徽标与捕捉徽标同为金圆，模板匹配会互相命中，
@@ -102,6 +102,17 @@ def find_compost_badge(img, th=0.72):
                         if os.path.exists(p) else False)
     if _compost is False or _compost is None or img is None:
         return False, None, 0.0
+    # 只在候选徽标附近的小窗口里比（整屏多点匹配太慢：实测 626ms）
+    ox, oy = 0, 0
+    if roi:
+        rx, ry, rw, rh = [int(v) for v in roi]
+        x0, y0 = max(0, rx - rw), max(0, ry - rh)
+        x1 = min(img.shape[1], rx + rw)
+        y1 = min(img.shape[0], ry + rh)
+        if x1 - x0 < 40 or y1 - y0 < 40:
+            return False, None, 0.0
+        img = img[y0:y1, x0:x1]
+        ox, oy = x0, y0
     small = cv2.resize(img, None, fx=SCALE, fy=SCALE)
     # 多尺度：徽标在画面上的大小会变（模板是 64px 基准）
     best, best_pos = 0.0, None
@@ -113,8 +124,8 @@ def find_compost_badge(img, th=0.72):
         _, mx, _, loc = cv2.minMaxLoc(r)
         if mx > best:
             best = float(mx)
-            best_pos = (int((loc[0] + tpl.shape[1] / 2) / SCALE),
-                        int((loc[1] + tpl.shape[0] / 2) / SCALE))
+            best_pos = (int((loc[0] + tpl.shape[1] / 2) / SCALE) + ox,
+                        int((loc[1] + tpl.shape[0] / 2) / SCALE) + oy)
     return best >= th, best_pos, best
 
 def find_beach_badge(img, th=BEACH_TH):
