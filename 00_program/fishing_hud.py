@@ -2638,7 +2638,10 @@ class UpdateWindow:
         try:
             round_fill(hdc, 0, 0, self.w, self.h, 12, PANEL_BG)
             gdi32.SetBkMode(hdc, TRANSPARENT)
-            self._text(hdc, 12, 6, 260, 26, '远程更新', self.font, TEXT_MAIN)
+            self._text(hdc, 12, 6, 200, 26, '远程更新', self.font, TEXT_MAIN)
+            round_fill(hdc, self.w - 62, 5, 56, 22, 6, BTN_ALT)
+            self._text(hdc, self.w - 62 + 10, 7, 44, 18, '关闭', self.font_s, 0xFFFFFF)
+            self.regions = [('__close', (self.w - 62, 5, 56, 22))]
 
             bar_x, bar_y, bar_w, bar_h = 14, 60, self.w - 28, 16
             round_fill(hdc, bar_x, bar_y, bar_w, bar_h, 8, 0x2A2A2A)
@@ -2676,6 +2679,18 @@ class UpdateWindow:
             return 0
         if msg == WM_TIMER:
             user32.InvalidateRect(hwnd, None, False)
+            return 0
+        if msg == WM_LBUTTONDOWN:
+            x, y = lp & 0xFFFF, (lp >> 16) & 0xFFFF
+            if x > 0x7FFF:
+                x -= 0x10000
+            if y > 0x7FFF:
+                y -= 0x10000
+            for nm, (rx, ry, rw, rh) in getattr(self, 'regions', []):
+                if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                    if nm == '__close':
+                        user32.ShowWindow(hwnd, 0)
+                    return 0
             return 0
         if msg == WM_NCHITTEST:
             sx, sy = lp & 0xFFFF, (lp >> 16) & 0xFFFF
