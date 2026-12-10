@@ -844,13 +844,13 @@ class FeedMonitor(threading.Thread):
 
             if not zero:
                 self.zeros = 0
-                time.sleep(0.12)          # 快速轮询：边跑边吃也要及时
+                time.sleep(0.06)          # 快速轮询：0.12→0.06，反应快一倍
                 continue
 
             # 连续 2 次判定为 0 才按（约 0.25 秒确认），避免一帧误判就吃
             self.zeros = getattr(self, 'zeros', 0) + 1
             if self.zeros < 2:
-                time.sleep(0.12)
+                time.sleep(0.06)
                 continue
             self.zeros = 0
             # 体力为 0：冷却期内不再按
@@ -863,7 +863,7 @@ class FeedMonitor(threading.Thread):
             try:
                 if foreground_exe().lower() != CONFIG['target_exe'].lower():
                     focus_game()
-                    time.sleep(0.15)
+                    time.sleep(0.08)      # 已在前台就不走这里；需要切回时缩短等待
             except Exception:
                 pass
             core.tap(0x5A, 0.012)       # Z —— 只按一下，别长按（长按会连吃/进动画）
