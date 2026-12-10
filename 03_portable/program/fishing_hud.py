@@ -1449,6 +1449,16 @@ def pickup_on(hud):
 
     def on_event(n, box):
         hud.set(detail=f'自动拾取 {n} 次（框 {box}）')
+        # 拾取/采摘也要计入统计：捡完等卡片出来再 OCR 一次
+        # （海胆、贝壳这类赶海物都是走 F 拾取，不走金色徽标）
+        def _grab_and_read():
+            time.sleep(0.9)
+            try:
+                im = grab()
+            except Exception:
+                return
+            read_harvest_async(im, 'pick_%d' % n, hud)
+        threading.Thread(target=_grab_and_read, daemon=True).start()
 
     def busy():
         # 砍树整套动作期间（切工具 + 挥 4 下）也让路：
