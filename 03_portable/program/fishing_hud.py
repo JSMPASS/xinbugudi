@@ -302,7 +302,7 @@ def fish_state(img):
 
 # 上鱼判定区域：钓上来后**左侧会弹出鱼名卡片**（鱼图标 + 名字，实测 y≈780-880、
 # x≈30-480）。原来取 y1140-1440 是错的，那块只有 Q/C/Enter 提示。
-BL = screen.box((0, 620, 700, 1060))
+BL = screen.box((0, 600, 900, 1120))
 # 阈值按实测 catch.log 标定：真上鱼 0.43-0.78，没上鱼 0.098 —— 中间取 0.25
 CATCH_TH = 0.25
 
@@ -312,6 +312,15 @@ def bl_crop(img):
     g = cv2.cvtColor(img[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
     return cv2.resize(g, (320, 150))
 
+
+
+def text_pixels(region):
+    """区域里"接近纯白"的像素数——游戏卡片的字是白字，沙地/水面几乎没有。"""
+    if region is None or region.size == 0:
+        return 0
+    hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
+    m = (hsv[:, :, 2] > 200) & (hsv[:, :, 1] < 55)
+    return int(m.sum())
 
 def bl_ratio(a, b, th=25):
     d = cv2.absdiff(a, b)
@@ -1518,11 +1527,16 @@ class Worker(threading.Thread):
             im = grab()
             cur = bl_crop(im)
             r = bl_ratio(base, cur)
-            if r > best:
-                best = r
-                best_frame = im       # 卡片刚出现、变化最大的那一帧才有名字
+            # 卡片判据：左侧出现"白色文字量"最多的那一帧才是卡片帧。
+            # 只按"变化最大"挑帧会挑到云/水波变化的帧（实测存下来是沙地）。
+            w = text_pixels(cur)
+            if w > getattr(self, '_best_text', 0) or r > best:
+                if w > getattr(self, '_best_text', 0):
+                    self._best_text = w
+                    best_frame = im
+                best = max(best, r)
             after = im
-            time.sleep(0.15)
+            time.sleep(0.12)
         # 存"变化最大"的那一帧，不是最后一帧（最后一帧卡片早没了）
         _LAST_FRAME = best_frame if best_frame is not None else after
         try:
@@ -1809,7 +1823,20 @@ def read_harvest_async(img, shot, hud):
     def work():
         try:
             import ocr_util
-            text, score, _ = ocr_util.ocr_region(img, BL)
+            best_img = img
+            text, score, _ = ocr_util.ocr_region(best_img, BL)
+            if not (text or '').strip():
+                # 存下来的帧没认出来：再抓 2 帧补试（卡片只显示很短，别错过）
+                for _ in range(2):
+                    time.sleep(0.35)
+                    try:
+                        im2 = grab()
+                    except Exception:
+                        break
+                    t2, s2, _2 = ocr_util.ocr_region(im2, BL)
+                    if (t2 or '').strip():
+                        text, score, best_img = t2, s2, im2
+                        break
         except Exception as e:
             text, score = '', 0.0
             log_event('收获', 'OCR 失败: %s' % e)
@@ -1818,10 +1845,15 @@ def read_harvest_async(img, shot, hud):
         if text:
             tier, bgr, info = 'unknown', (150, 150, 150), {}
             try:
-                lines = ocr_util.ocr_lines(img, BL)
+                lines = ocr_util.ocr_lines(best_img, BL)
                 if lines:
-                    # 取最长的一行当物品名；图标圆在名字左边，用它的底色判稀有度
-                    name_line = max(lines, key=lambda r: len(r[0]))
+                    # 排除任务/系统提示那类长句，只在剩下的里面挑物品名
+                    skip = ('提升', '任务', '等级', '获得', '累计', '亲密', '图鉴')
+                    cand = [r for r in lines if len(r[0]) <= 8
+                            and not any(k in r[0] for k in skip)]
+                    if not cand:
+                        cand = [r for r in lines if len(r[0]) <= 8] or lines
+                    name_line = cand[0]
                     x1, y1, x2, y2 = name_line[2]
                     cy = (y1 + y2) // 2
                     half = max(24, int((y2 - y1) * 1.15))
