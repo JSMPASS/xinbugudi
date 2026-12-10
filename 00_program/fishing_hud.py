@@ -617,6 +617,11 @@ class CatchMonitor(threading.Thread):
                 # 左键点徽标（不是 F）：点到图标上才会触发捕捉/赶海
                 core.click_at(pos[0], pos[1])
                 _BADGE_LAST[0] = now
+                # 抓到的生物也会弹名字卡片，等一下再 OCR 并记入统计
+                threading.Thread(
+                    target=read_harvest_async,
+                    args=(None, 'catch_%s' % self.name, self.hud),
+                    daemon=True).start()
                 log_event(self.name, '标记出现（%.2f）已左键点击 @%d,%d' % (score, pos[0], pos[1]))
                 self.hud.set(status=self.name, detail=f'标记出现（{score:.2f}）→ 点击')
             time.sleep(0.15)
@@ -1848,33 +1853,17 @@ def read_harvest_async(img, shot, hud):
             return
         text = (text or '').strip()
         if text:
-            tier, bgr, info = 'unknown', (150, 150, 150), {}
+            tier = rar.tier_of(text)      # 按名字查品质表，不依赖卡片颜色
+            bgr, info = (0, 0, 0), {}
             try:
                 lines = ocr_util.ocr_lines(best_img, BL)
-                if lines:
-                    # 排除任务/系统提示那类长句，只在剩下的里面挑物品名
-                    skip = ('提升', '任务', '等级', '获得', '累计', '亲密', '图鉴')
-                    cand = [r for r in lines if len(r[0]) <= 8
-                            and not any(k in r[0] for k in skip)]
-                    if not cand:
-                        cand = [r for r in lines if len(r[0]) <= 8] or lines
-                    name_line = cand[0]
-                    x1, y1, x2, y2 = name_line[2]
-                    cy = (y1 + y2) // 2
-                    half = max(24, int((y2 - y1) * 1.15))
-                    icon_rect = (x1 - half * 2, cy - half, x1 - 6, cy + half)
-                    tier, bgr, info = rar.tier_from_disc(img, icon_rect)
-                    if tier == 'unknown':
-                        # 圆底没判出来就退回看文字颜色
-                        tier2, bgr2, info2 = rar.tier_from_text(img, name_line[2])
-                        if tier2 != 'unknown':
-                            tier, bgr, info = tier2, bgr2, info2
+                # 品质由名字决定（卡片上看不出稀有度，实测确认）
             except Exception as e:
                 log_event('收获', '判色失败: %s' % e)
             tally_add(tier, text)
-            log_event('收获', '%s ［%s］（置信度 %.2f，%s，卡片 %s）'
-                      % (text, rar.tier_name(tier), score, info, shot))
-            hud.detail = '获得：%s（%s）' % (text, rar.tier_name(tier))
+            log_event('收获', '%s ［%s］（置信度 %.2f，卡片 %s）'
+                      % (text, rar.label(tier), score, shot))
+            hud.detail = '获得：%s（%s）' % (text, rar.label(tier))
         else:
             log_event('收获', '没认出文字（卡片 %s）' % shot)
             hud.detail = '获得物品（未识别），见卡片 %s' % shot
@@ -2264,6 +2253,20 @@ def tally_add(tier, name):
     with TALLY_LOCK:
         k = (tier, name)
         TALLY[k] = TALLY.get(k, 0) + 1
+    if tier == 'unknown':
+        # 品质表里没有的名字记下来，方便一次性补进 rarity_table.py
+        try:
+            os.makedirs(RUN_DIR, exist_ok=True)
+            p = os.path.join(RUN_DIR, '品质待补.txt')
+            seen = set()
+            if os.path.exists(p):
+                with open(p, encoding='utf-8') as f:
+                    seen = set(x.strip() for x in f)
+            if name not in seen:
+                with open(p, 'a', encoding='utf-8') as f:
+                    f.write(name + '\n')
+        except Exception:
+            pass
 
 
 def tally_rows():
@@ -2362,14 +2365,14 @@ class TallyWindow:
             last_tier = None
             for tier, name, cnt in rows[self.scroll:self.scroll + 9]:
                 if tier != last_tier:
-                    self._text(hdc, 12, y, 120, 18, '【%s】' % rar.tier_name(tier),
-                               self.font_s, rar.tier_colorref(tier))
+                    self._text(hdc, 12, y, 120, 18, '【%s】' % rar.label(tier),
+                               self.font_s, rar.colorref(tier))
                     last_tier = tier
                     y += 22
                 self._text(hdc, 26, y, self.w - 90, 22, name, self.font,
-                           rar.tier_colorref(tier))
+                           rar.colorref(tier))
                 self._text(hdc, self.w - 70, y, 50, 22, 'x%d' % cnt, self.font,
-                           rar.tier_colorref(tier))
+                           rar.colorref(tier))
                 y += 24
                 if y > self.h - 40:
                     break
