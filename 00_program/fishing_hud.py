@@ -1843,20 +1843,24 @@ def read_harvest_async(img, shot, hud):
     def work():
         try:
             import ocr_util
-            best_img = img
+            # 卡片出现时间不定（实测常晚于收线 1~3 秒），所以先"等卡片"：
+            # 每 0.12 秒抓一帧，看左侧白字像素，一超过 350 就认定卡片来了。
+            best_img, best_w = img, 0
+            if img is not None:
+                x1, y1, x2, y2 = BL
+                best_w = text_pixels(img[y1:y2, x1:x2])
+            deadline = time.time() + 4.0
+            while best_w < 350 and time.time() < deadline:
+                time.sleep(0.12)
+                try:
+                    im2 = grab()
+                except Exception:
+                    break
+                x1, y1, x2, y2 = BL
+                w2 = text_pixels(im2[y1:y2, x1:x2])
+                if w2 > best_w:
+                    best_w, best_img = w2, im2
             text, score, _ = ocr_util.ocr_region(best_img, BL)
-            if not (text or '').strip():
-                # 存下来的帧没认出来：再抓 2 帧补试（卡片只显示很短，别错过）
-                for _ in range(2):
-                    time.sleep(0.35)
-                    try:
-                        im2 = grab()
-                    except Exception:
-                        break
-                    t2, s2, _2 = ocr_util.ocr_region(im2, BL)
-                    if (t2 or '').strip():
-                        text, score, best_img = t2, s2, im2
-                        break
         except Exception as e:
             text, score = '', 0.0
             log_event('收获', 'OCR 失败: %s' % e)
