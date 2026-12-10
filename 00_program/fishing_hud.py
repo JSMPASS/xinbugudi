@@ -606,11 +606,7 @@ class CatchMonitor(threading.Thread):
                 continue
             # 只在中段找徽标：实测出现位置 y≈520/664，都落在 15%~85% 内，
             # 面积减到 70%，模板匹配从 106ms 降到约 70ms
-            _y0 = int(img.shape[0] * 0.15)
-            _y1 = int(img.shape[0] * 0.85)
-            ok, pos, score = self.finder(img[_y0:_y1])
-            if ok and pos:
-                pos = (pos[0], pos[1] + _y0)
+            ok, pos, score = self.finder(img)
             now = time.time()
             if not ok:
                 # 每 2 秒记一次当前最高分，判断是"没认出来"还是"根本没在跑"
