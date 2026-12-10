@@ -77,6 +77,7 @@ WM_DESTROY = 0x0002
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
 WM_TIMER = 0x0113
+WM_MOUSEWHEEL = 0x020A
 WM_NCHITTEST = 0x0084
 HTCAPTION = 2
 HTCLIENT = 1
@@ -84,6 +85,7 @@ SW_SHOW = 5
 DT_LEFT = 0x0
 DT_SINGLELINE = 0x20
 DT_VCENTER = 0x4
+DT_END_ELLIPSIS = 0x8000
 TRANSPARENT = 1
 COLORKEY = 0xFF00FF          # 洋红抠掉当透明
 PANEL_BG = 0x2B2118
@@ -95,8 +97,8 @@ BTN_ALT = 0x4C4C4C
 
 FONT_NAME = 'Microsoft YaHei'
 
-TPL_DIR = os.path.join(HERE, '模板')
-RUN_DIR = os.path.join(HERE, '_运行记录')
+TPL_DIR = os.path.join(HERE, 'templates')
+RUN_DIR = os.path.join(HERE, '_runs')
 from auto_pickup import AutoPickup
 import auto_pickup as _ap
 import stamina_detect as stamina
@@ -105,6 +107,7 @@ import detect_actions as acts
 
 PICKUP = {'th': None, 'worker': None}
 import screen
+import rarity_util as rar
 
 CORNER = screen.box((2300, 1230, 2500, 1400))
 PAD = 40
@@ -242,7 +245,7 @@ def is_self_foreground():
         return False
 
 
-_TRACE = os.path.join(HERE, '_运行记录', 'paint_trace.log')
+_TRACE = os.path.join(HERE, '_runs', 'paint_trace.log')
 
 
 def _trace(msg):
@@ -1007,9 +1010,9 @@ class Hud:
 
         # 标题栏按钮必须保留：不画它们，那片区域会被当成标题栏，
         # 点击变成拖动窗口 —— 面板一开就"点不动"（2026-12-10 实测）
-        for name, label in (('log', '日志'), ('quit', '退出'), ('fold', '收起')):
-            rx = (self.w - 62 if name == 'fold'
-                  else (self.w - 122 if name == 'quit' else self.w - 182))
+        for name, label in (('tally', '统计'), ('log', '日志'), ('quit', '退出'), ('fold', '收起')):
+            _off = {'fold': 62, 'quit': 122, 'log': 182, 'tally': 242}[name]
+            rx = self.w - _off
             rect = (rx, 5, 56, 22)
             round_fill(hdc, rect[0], rect[1], rect[2], rect[3], 6, BTN_ALT)
             self._text(hdc, rect[0] + 10, rect[1] + 2, 44, 18, label, self.font_s, 0xFFFFFF)
@@ -1128,10 +1131,9 @@ class Hud:
                 return
             _trace('paint: 普通 h=%d bind=%s' % (self.h, self.bind_mode))
 
-            # 标题栏：日志 / 收起
-            for name, label in (('log', '日志'), ('quit', '退出'), ('fold', '收起')):
-                rx = (self.w - 62 if name == 'fold'
-                      else (self.w - 122 if name == 'quit' else self.w - 182))
+            # 标题栏：统计 / 日志 / 退出 / 收起
+            for name, label in (('tally', '统计'), ('log', '日志'), ('quit', '退出'), ('fold', '收起')):
+                rx = self.w - {'fold': 62, 'quit': 122, 'log': 182, 'tally': 242}[name]
                 rect = (rx, 5, 56, 22)
                 round_fill(hdc, rect[0], rect[1], rect[2], rect[3], 6, BTN_ALT)
                 self._text(hdc, rect[0] + 10, rect[1] + 2, 44, 18, label, self.font_s, 0xFFFFFF)
@@ -1226,6 +1228,12 @@ class Hud:
                 elif name == 'quit':
                     log_event('系统', '点「退出」，脚本结束')
                     try:
+                        with open(os.path.join(LOG_DIR, '统计.log'), 'a',
+                                  encoding='utf-8') as f:
+                            f.write(tally_digest() + '\n\n')
+                    except Exception:
+                        pass
+                    try:
                         clear_stuck_input()
                     except Exception:
                         pass
@@ -1235,6 +1243,12 @@ class Hud:
                         open_logs()
                     except Exception as e:
                         self.set(detail='打开日志失败: %s' % e)
+                elif name == 'tally':
+                    log_event('系统', '统计: 命中按钮')
+                    try:
+                        open_tally(self)
+                    except Exception as e:
+                        self.set(detail='打开统计窗失败: %s' % e)
                 elif name == 'keys':
                     try:
                         open_keys(self)
@@ -1756,7 +1770,7 @@ def user_busy():
 
 # ---------- 分类日志 ----------
 
-LOG_DIR = os.path.join(HERE, '_运行记录', '日志')
+LOG_DIR = os.path.join(HERE, '_runs', 'logs')
 
 
 def log_event(cat, text):
@@ -1780,7 +1794,7 @@ def save_harvest(img):
     if img is None:
         return '(无帧)'
     try:
-        d = os.path.join(HERE, '_运行记录', '收获')
+        d = os.path.join(HERE, '_runs', '收获')
         os.makedirs(d, exist_ok=True)
         name = time.strftime('%H%M%S') + '.png'
         crop = img[BL[1]:BL[3], BL[0]:BL[2]]
@@ -1802,8 +1816,28 @@ def read_harvest_async(img, shot, hud):
             return
         text = (text or '').strip()
         if text:
-            log_event('收获', '%s（置信度 %.2f，卡片 %s）' % (text, score, shot))
-            hud.detail = '获得：%s' % text
+            tier, bgr, info = 'unknown', (150, 150, 150), {}
+            try:
+                lines = ocr_util.ocr_lines(img, BL)
+                if lines:
+                    # 取最长的一行当物品名；图标圆在名字左边，用它的底色判稀有度
+                    name_line = max(lines, key=lambda r: len(r[0]))
+                    x1, y1, x2, y2 = name_line[2]
+                    cy = (y1 + y2) // 2
+                    half = max(24, int((y2 - y1) * 1.15))
+                    icon_rect = (x1 - half * 2, cy - half, x1 - 6, cy + half)
+                    tier, bgr, info = rar.tier_from_disc(img, icon_rect)
+                    if tier == 'unknown':
+                        # 圆底没判出来就退回看文字颜色
+                        tier2, bgr2, info2 = rar.tier_from_text(img, name_line[2])
+                        if tier2 != 'unknown':
+                            tier, bgr, info = tier2, bgr2, info2
+            except Exception as e:
+                log_event('收获', '判色失败: %s' % e)
+            tally_add(tier, text)
+            log_event('收获', '%s ［%s］（置信度 %.2f，%s，卡片 %s）'
+                      % (text, rar.tier_name(tier), score, info, shot))
+            hud.detail = '获得：%s（%s）' % (text, rar.tier_name(tier))
         else:
             log_event('收获', '没认出文字（卡片 %s）' % shot)
             hud.detail = '获得物品（未识别），见卡片 %s' % shot
@@ -2179,6 +2213,199 @@ def open_keys(hud):
     return _KEYWIN
 
 
+
+# ==== 本次运行统计 ====
+TALLY = {}            # {(tier, name): count}
+TALLY_LOCK = threading.Lock()
+SESSION_START = time.strftime('%Y-%m-%d %H:%M:%S')
+
+
+def tally_add(tier, name):
+    name = (name or '').strip()
+    if not name:
+        return
+    with TALLY_LOCK:
+        k = (tier, name)
+        TALLY[k] = TALLY.get(k, 0) + 1
+
+
+def tally_rows():
+    """按 金 / 紫 / 白 / 未知 顺序排好返回 [(tier, name, count)]。"""
+    order = {'gold': 0, 'purple': 1, 'white': 2, 'unknown': 3}
+    with TALLY_LOCK:
+        items = [(k[0], k[1], v) for k, v in TALLY.items()]
+    items.sort(key=lambda x: (order.get(x[0], 9), -x[2], x[1]))
+    return items
+
+
+def tally_digest():
+    """生成文本汇总（退出时写盘）。"""
+    rows = tally_rows()
+    lines = ['本次运行统计  开始于 %s' % SESSION_START, '']
+    for tier in ('gold', 'purple', 'white', 'unknown'):
+        grp = [r for r in rows if r[0] == tier]
+        if not grp:
+            continue
+        lines.append('【%s】' % rar.tier_name(tier))
+        for _, name, cnt in grp:
+            lines.append('  %-16s x%d' % (name, cnt))
+    lines.append('')
+    lines.append('合计 %d 件' % sum(r[2] for r in rows))
+    return '\n'.join(lines)
+
+
+class TallyWindow:
+    """本次运行统计窗。"""
+
+    W = 460
+
+    def __init__(self, hud, x=1000, y=220):
+        self.hud = hud
+        self.w = self.W
+        self.h = 300
+        self.x, self.y = x, y
+        self.regions = []
+        self.scroll = 0
+        self.font = u32(gdi32.CreateFontW(-15, 0, 0, 0, 500, 0, 0, 0, 134, 0, 0, 0, 0, 'Microsoft YaHei'))
+        self.font_s = u32(gdi32.CreateFontW(-13, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 0, 0, 'Microsoft YaHei'))
+        self._proc = WNDPROC(self._wndproc)
+        self._create()
+
+    def _create(self):
+        hinst = ctypes.windll.kernel32.GetModuleHandleW(None)
+        cls = WNDCLASSW()
+        cls.lpfnWndProc = self._proc
+        cls.hInstance = hinst
+        cls.lpszClassName = 'FishingTally'
+        cls.hCursor = user32.LoadCursorW(None, 32512)
+        cls.hbrBackground = u32(gdi32.CreateSolidBrush(COLORKEY))
+        user32.RegisterClassW(ctypes.byref(cls))
+        self.hwnd = user32.CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            'FishingTally', '本次统计', WS_POPUP | WS_VISIBLE,
+            self.x, self.y, self.w, self.h, None, None, hinst, None)
+        user32.SetLayeredWindowAttributes(self.hwnd, COLORKEY, 242,
+                                          LWA_COLORKEY | LWA_ALPHA)
+        user32.ShowWindow(self.hwnd, SW_SHOW)
+        user32.SetTimer(self.hwnd, 5, 500, None)
+
+    def _text(self, hdc, x, y, w, h, s, font, color):
+        r = RECT(x, y, x + w, y + h)
+        gdi32.SetTextColor(hdc, color)
+        gdi32.SelectObject(hdc, font)
+        user32.DrawTextW(hdc, s, -1, ctypes.byref(r),
+                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
+
+    def _paint(self, hwnd):
+        ps = PAINTSTRUCT()
+        user32.BeginPaint(hwnd, ctypes.byref(ps))
+        # 双缓冲：先画到内存位图再一次性贴上去。直接画到 ps.hdc 时，
+        # 分层窗口只有部分区域可见，内容会变成透明（实测）。
+        mem = gdi32.CreateCompatibleDC(ps.hdc)
+        bmp = gdi32.CreateCompatibleBitmap(ps.hdc, self.w, self.h)
+        old = gdi32.SelectObject(mem, bmp)
+        hdc = mem
+        try:
+            round_fill(hdc, 0, 0, self.w, self.h, 12, PANEL_BG)
+            gdi32.SetBkMode(hdc, TRANSPARENT)
+            self.regions = []
+
+            self._text(hdc, 12, 6, 300, 26, '本次统计', self.font, TEXT_MAIN)
+            round_fill(hdc, self.w - 62, 5, 56, 22, 6, BTN_ALT)
+            self._text(hdc, self.w - 62 + 10, 7, 44, 18, '关闭', self.font_s, 0xFFFFFF)
+            self.regions.append(('__close', (self.w - 62, 5, 56, 22)))
+
+            rows = tally_rows()
+            total = sum(r[2] for r in rows)
+            self._text(hdc, 12, 34, self.w - 24, 20,
+                       '开始 %s ｜ 合计 %d 件' % (SESSION_START[11:], total),
+                       self.font_s, TEXT_DIM)
+
+            y = 60
+            last_tier = None
+            for tier, name, cnt in rows[self.scroll:self.scroll + 9]:
+                if tier != last_tier:
+                    self._text(hdc, 12, y, 120, 18, '【%s】' % rar.tier_name(tier),
+                               self.font_s, rar.tier_colorref(tier))
+                    last_tier = tier
+                    y += 22
+                self._text(hdc, 26, y, self.w - 90, 22, name, self.font,
+                           rar.tier_colorref(tier))
+                self._text(hdc, self.w - 70, y, 50, 22, 'x%d' % cnt, self.font,
+                           rar.tier_colorref(tier))
+                y += 24
+                if y > self.h - 40:
+                    break
+
+            if not rows:
+                self._text(hdc, 20, 80, self.w - 40, 24,
+                           '还没有记录。上鱼或采集后会自动统计。', self.font_s, TEXT_DIM)
+
+            gdi32.BitBlt(ps.hdc, 0, 0, self.w, self.h, mem, 0, 0, SRCCOPY)
+        finally:
+            gdi32.SelectObject(mem, old)
+            gdi32.DeleteObject(bmp)
+            gdi32.DeleteDC(mem)
+            user32.EndPaint(hwnd, ctypes.byref(ps))
+
+    def _wndproc(self, hwnd, msg, wp, lp):
+        if msg == WM_PAINT:
+            self._paint(hwnd)
+            return 0
+        if msg == WM_TIMER:
+            user32.InvalidateRect(hwnd, None, False)
+            return 0
+        if msg == WM_MOUSEWHEEL:
+            d = (wp >> 16) & 0xFFFF
+            if d > 0x7FFF:
+                d -= 0x10000
+            self.scroll = max(0, self.scroll + (-3 if d > 0 else 3))
+            user32.InvalidateRect(hwnd, None, False)
+            return 0
+        if msg == WM_LBUTTONDOWN:
+            x = lp & 0xFFFF
+            y = (lp >> 16) & 0xFFFF
+            if x > 0x7FFF:
+                x -= 0x10000
+            if y > 0x7FFF:
+                y -= 0x10000
+            for name, (rx, ry, rw, rh) in self.regions:
+                if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                    if name == '__close':
+                        user32.ShowWindow(self.hwnd, 0)
+                    return 0
+            return 0
+        if msg == WM_NCHITTEST:
+            sx = lp & 0xFFFF
+            sy = (lp >> 16) & 0xFFFF
+            if sx > 0x7FFF:
+                sx -= 0x10000
+            if sy > 0x7FFF:
+                sy -= 0x10000
+            r = RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(r))
+            cx, cy = sx - r.left, sy - r.top
+            if 6 <= cx <= 42 and 4 <= cy <= 30:
+                return HTCAPTION
+            return HTCLIENT
+        if msg == WM_DESTROY:
+            return 0
+        return user32.DefWindowProcW(hwnd, msg, wp, lp)
+
+
+_TALLY_WIN = None
+
+
+def open_tally(hud):
+    global _TALLY_WIN
+    if _TALLY_WIN is None or not user32.IsWindow(_TALLY_WIN.hwnd):
+        _TALLY_WIN = TallyWindow(hud)
+    else:
+        user32.ShowWindow(_TALLY_WIN.hwnd, SW_SHOW)
+        user32.SetForegroundWindow(_TALLY_WIN.hwnd)
+    return _TALLY_WIN
+
+
 def say(msg):
     """pythonw 下 sys.stdout 是 None，直接 print 会抛错把进程带崩。"""
     try:
@@ -2219,7 +2446,7 @@ def self_elevate():
 
 def startup_log(msg):
     try:
-        d = os.path.join(HERE, '_运行记录')
+        d = os.path.join(HERE, '_runs')
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, '启动.log'), 'a', encoding='utf-8') as f:
             f.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} pid={os.getpid()} {msg}\n')

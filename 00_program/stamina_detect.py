@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TPL_PATH = os.path.join(HERE, '模板', 'tpl_stamina_0.png')
+TPL_PATH = os.path.join(HERE, 'templates', 'tpl_stamina_0.png')
 
 # 数字可能出现的搜索窗（比单个字形大，容忍图标位置微动）
 import screen

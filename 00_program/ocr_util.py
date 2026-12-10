@@ -60,3 +60,40 @@ def has_text(img, box, keywords, th=0.55):
     if score < th:
         return False, text, score
     return any(k in text for k in keywords), text, score
+
+
+def ocr_lines(img, box=None):
+    """返回 [(文本, 置信度, (x1,y1,x2,y2))]，坐标已映射回原图。
+
+    用于"认字之后还想看这个字是什么颜色"的场景（稀有度判定）。
+    """
+    if img is None:
+        return []
+    h, w = img.shape[:2]
+    if box:
+        bx1, by1, bx2, by2 = box
+        bx1, by1 = max(0, bx1), max(0, by1)
+        bx2, by2 = min(w, bx2), min(h, by2)
+        crop = img[by1:by2, bx1:bx2]
+    else:
+        bx1 = by1 = 0
+        crop = img
+    if crop.size == 0:
+        return []
+    big = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    try:
+        res, _ = _engine()(big)
+    except Exception:
+        return []
+    out = []
+    for item in (res or []):
+        try:
+            pts, text, score = item[0], item[1], float(item[2])
+            xs = [p[0] / 2.0 for p in pts]
+            ys = [p[1] / 2.0 for p in pts]
+        except Exception:
+            continue
+        out.append((text, score,
+                    (int(bx1 + min(xs)), int(by1 + min(ys)),
+                     int(bx1 + max(xs)), int(by1 + max(ys)))))
+    return out
