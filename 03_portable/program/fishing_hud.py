@@ -1520,6 +1520,7 @@ class Worker(threading.Thread):
         best = 0.0
         after = None
         best_frame = None
+        self._best_text = 0
         global _LAST_FRAME
         while time.time() - t0 < sec:
             if self.stop_evt.is_set() or stop_requested():
@@ -1529,7 +1530,8 @@ class Worker(threading.Thread):
             r = bl_ratio(base, cur)
             # 卡片判据：左侧出现"白色文字量"最多的那一帧才是卡片帧。
             # 只按"变化最大"挑帧会挑到云/水波变化的帧（实测存下来是沙地）。
-            w = text_pixels(cur)
+            _x1, _y1, _x2, _y2 = BL
+            w = text_pixels(im[_y1:_y2, _x1:_x2])   # 必须用彩色原图区域，cur 是灰度
             if w > getattr(self, '_best_text', 0) or r > best:
                 if w > getattr(self, '_best_text', 0):
                     self._best_text = w
