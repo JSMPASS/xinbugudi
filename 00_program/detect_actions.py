@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TPL_DIR = os.path.join(HERE, 'templates')
+TPL_DIR = os.path.join(HERE, '模板')
 
 _badge = None
 _axe = None
@@ -84,6 +84,38 @@ def find_catch_badge(img, th=CATCH_TH):
            int((loc[1] + tpl.shape[0] / 2) / SCALE))
     return float(mx) >= th, pos, float(mx)
 
+
+
+_compost = None
+
+
+def find_compost_badge(img, th=0.72):
+    """堆肥完成的金圆（内含对勾）——它不是捕捉/赶海标记，必须排除。
+
+    实测这枚徽标与捕捉徽标同为金圆，模板匹配会互相命中，
+    所以单独做一张负模板，命中即跳过本次点击。
+    """
+    global _compost
+    if _compost is None:
+        p = os.path.join(TPL_DIR, 'tpl_compost_badge.png')
+        _compost = (cv2.imdecode(np.fromfile(p, np.uint8), cv2.IMREAD_UNCHANGED)
+                        if os.path.exists(p) else False)
+    if _compost is False or _compost is None or img is None:
+        return False, None, 0.0
+    small = cv2.resize(img, None, fx=SCALE, fy=SCALE)
+    # 多尺度：徽标在画面上的大小会变（模板是 64px 基准）
+    best, best_pos = 0.0, None
+    for mul in (0.9, 1.1, 1.3, 1.5, 1.7, 1.9):
+        tpl = cv2.resize(_compost, None, fx=SCALE * mul, fy=SCALE * mul)
+        if small.shape[0] < tpl.shape[0] or small.shape[1] < tpl.shape[1]:
+            continue
+        r = cv2.matchTemplate(small, tpl, cv2.TM_CCOEFF_NORMED)
+        _, mx, _, loc = cv2.minMaxLoc(r)
+        if mx > best:
+            best = float(mx)
+            best_pos = (int((loc[0] + tpl.shape[1] / 2) / SCALE),
+                        int((loc[1] + tpl.shape[0] / 2) / SCALE))
+    return best >= th, best_pos, best
 
 def find_beach_badge(img, th=BEACH_TH):
     """赶海标记（金圆 + 贝壳/螺形）。

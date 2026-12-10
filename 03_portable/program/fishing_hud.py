@@ -616,6 +616,17 @@ class CatchMonitor(threading.Thread):
                     except Exception:
                         pass
             if ok and pos and (now - _BADGE_LAST[0]) > 0.5:
+                # 先排除"堆肥完成"那枚金圆（内含对勾）——它长得像捕捉/赶海标记，
+                # 实测会被误点，点完什么都不发生还占掉冷却。
+                try:
+                    bad, _, bad_s = acts.find_compost_badge(img)
+                    if bad and bad_s >= score - 0.02:
+                        if now - getattr(self, '_skip_log', 0) > 3.0:
+                            self._skip_log = now
+                            log_event(self.name, '跳过堆肥徽标（%.2f）' % bad_s)
+                        continue
+                except Exception:
+                    pass
                 # 左键点徽标（不是 F）：点到图标上才会触发捕捉/赶海
                 core.click_at(pos[0], pos[1])
                 _BADGE_LAST[0] = now
