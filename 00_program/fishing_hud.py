@@ -139,7 +139,7 @@ CONFIG = {
     'bite_timeout': 25.0,
     'reel_timeout': 25.0,
     'tap_interval': 0.09,     # 淡水：点按间隔
-    'red_tap': 0.015,         # 海鱼红线：高频点按（频率已按要求翻倍）
+    'red_tap': 0.0075,        # 海鱼红线：高频点按（2026-12-11 再翻一倍，0.015 -> 0.0075）
     'hold_tick': 0.06,
     'catch_check_sec': 2.5,   # 收线结束后观察左下角图标的时长
 }
@@ -1792,9 +1792,11 @@ class Worker(threading.Thread):
     def hold(self, down, tag='收线'):
         core._mouse(0, 0, (core.MOUSEEVENTF_LEFTDOWN if down else core.MOUSEEVENTF_LEFTUP), tag if down else '')
 
+    CLICK_HOLD = 0.015      # 左键按住的时长（原 0.03；和 red_tap 一起减半才算真的翻倍）
+
     def click(self, tag='收线点按'):
         self.hold(True, tag)
-        time.sleep(0.03)
+        time.sleep(self.CLICK_HOLD)
         self.hold(False)
 
     def cast(self):
