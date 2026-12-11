@@ -98,7 +98,10 @@ BTN_ALT = 0x4C4C4C
 
 FONT_NAME = 'Microsoft YaHei'
 
-TPL_DIR = os.path.join(HERE, '模板')
+# 发布包用 ASCII 目录名（templates/models）——实测 bat 里带中文路径在部分机器上解析失败，
+# 所以两种名字都认，开发目录继续用中文名。
+TPL_DIR = next((p for p in (os.path.join(HERE, '模板'), os.path.join(HERE, 'templates'))
+                if os.path.isdir(p)), os.path.join(HERE, '模板'))
 RUN_DIR = os.path.join(HERE, '_运行记录')
 from auto_pickup import AutoPickup
 import auto_pickup as _ap

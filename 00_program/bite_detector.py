@@ -16,7 +16,9 @@ import cv2
 import onnxruntime as ort
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MODEL = os.path.join(HERE, '模型', 'best.onnx')
+MODEL = next((p for p in (os.path.join(HERE, '模型', 'best.onnx'),
+                          os.path.join(HERE, 'models', 'best.onnx'))
+                 if os.path.exists(p)), os.path.join(HERE, '模型', 'best.onnx'))
 
 CONF = 0.30
 # 尺寸选型实测（fishing03，310 帧）：

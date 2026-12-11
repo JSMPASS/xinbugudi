@@ -13,7 +13,8 @@ import cv2
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TPL_DIR = os.path.join(HERE, '模板')
+TPL_DIR = next((p for p in (os.path.join(HERE, '模板'), os.path.join(HERE, 'templates'))
+                if os.path.isdir(p)), os.path.join(HERE, '模板'))
 
 _badge = None
 _axe = None
