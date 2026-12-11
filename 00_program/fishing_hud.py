@@ -334,6 +334,9 @@ TPL_HOOK = load_tpl('tpl_bite_hook.png')     # 右下角金圈鱼钩 = 鱼咬钩
 # 碎贝壳/心鸟蛤/银鲳/遮目鱼/沙丁鱼）全部一次认出，11 张空景全空。
 # 早先"先 A 后 B 认两次"的做法在这里退化成一次：开销减半，效果不变。
 CARD_TEXT_BOX = (110, 136, 490, 236)
+# OCR 固定误读修正：识别器把「鲳」读成「鱼」。历史 收货日志里 银鲳 出现 5 次、银鱼 0 次，
+# 所以这条映射是安全的；以后发现别的固定误读往这里加。
+OCR_FIX = {"银鱼": "银鲳"}
 CARD_TRIES = 3                          # 最多认 3 次（含触发瞬间那次）
 CARD_GAP = 0.2                          # （保留常量，实际间隔由下面的 0.1 秒轮询控制）
 
@@ -374,6 +377,38 @@ def bl_crop(img):
     g = cv2.cvtColor(img[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
     return cv2.resize(g, (320, 150))
 
+
+
+def card_glyphs(region):
+    """数"像字"的白色块：卡片白字高 20~40px，草地小花/水面白点只有个位数像素。
+
+    返回 (块数, 字形总面积, 包围盒)。实测（2026-12-12 同一批存档帧）：
+      银鲳卡 3 块 / 面积 764   罗非鱼卡 4 块 / 1359   马口鱼卡 3 块 / 1129
+      草地    1 块 / 341       沙滩   0 块          夜间水面 0 块
+
+    为什么不能只看白像素总量：草地上那三朵小白花有 420 个白像素，
+    和"银鲳"这种两字卡（约 430）几乎一样多，旧判据全靠总量，于是把草地当成了上鱼。
+    """
+    if region is None or region.size == 0:
+        return 0, 0, None
+    hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
+    v, s = hsv[:, :, 2], hsv[:, :, 1]
+    mask = ((v > 185) & (s < 95)).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    n, _lab, stats, _cent = cv2.connectedComponentsWithStats(mask, 8)
+    cnt, area = 0, 0
+    x0 = y0 = 10 ** 6
+    x1 = y1 = -1
+    for i in range(1, n):
+        x, y, w, h, a = stats[i]
+        if h >= 16 and a >= 45 and w >= 6:
+            cnt += 1
+            area += int(a)
+            x0, y0 = min(x0, x), min(y0, y)
+            x1, y1 = max(x1, x + w), max(y1, y + h)
+    if cnt == 0:
+        return 0, 0, None
+    return cnt, area, (x0, y0, x1, y1)
 
 
 def text_pixels(region):
@@ -1833,6 +1868,7 @@ class Worker(threading.Thread):
         after = None
         best_frame = None
         self._best_text = 0
+        self._best_glyph = 0
         global _LAST_FRAME
         while time.time() - t0 < sec:
             if self.stop_evt.is_set() or stop_requested():
@@ -1843,11 +1879,17 @@ class Worker(threading.Thread):
             # 卡片判据：左侧出现"白色文字量"最多的那一帧才是卡片帧。
             # 只按"变化最大"挑帧会挑到云/水波变化的帧（实测存下来是沙地）。
             _x1, _y1, _x2, _y2 = BL
-            w = text_pixels(im[_y1:_y2, _x1:_x2])   # 必须用彩色原图区域，cur 是灰度
-            if w > getattr(self, '_best_text', 0) or r > best:
+            region = im[_y1:_y2, _x1:_x2]           # 必须用彩色原图区域，cur 是灰度
+            w = text_pixels(region)
+            gcnt, _garea, _gbox = card_glyphs(region)
+            if w > getattr(self, '_best_text', 0) or r > best or gcnt > getattr(self, '_best_glyph', 0):
                 if w > getattr(self, '_best_text', 0):
                     self._best_text = w
                     best_frame = im
+                if gcnt > getattr(self, '_best_glyph', 0):
+                    self._best_glyph = gcnt
+                    if best_frame is None:
+                        best_frame = im
                 best = max(best, r)
             after = im
             time.sleep(0.12)
@@ -1868,10 +1910,13 @@ class Worker(threading.Thread):
         # 卡片白字量才是最可靠的"上鱼"证据：卡片一出现白字就上千，
         # 而"左侧变化比"会被云/水波干扰（实测真上鱼 0.18 被误判成没上鱼）。
         txt = getattr(self, '_best_text', 0)
+        glyph = getattr(self, '_best_glyph', 0)
         # 2026-12-12 实测：夜里水面晃动 46.3% 变化、白字 0，被旧判据（txt>=350 或 变化>=0.25）
         # 判成"上鱼"，接着去认一张根本没有卡片的图 → 统计漏记。
         # 真上鱼的白字量是 1779 / 2171，所以以白字为主；变化比只在白字也有一点时才作补充。
-        caught = txt >= 350 or (best >= CATCH_TH and txt >= 120)
+        # 卡片白字 = 20~40px 高的字块（卡片上通常 3~4 个）；草地小花/沙滩白点只有 0~1 个。
+        # 实测草地三朵小花 421 个白像素、和两字卡几乎一样多，光看白像素总量分不开。
+        caught = glyph >= 2 and (txt >= 350 or (best >= CATCH_TH and txt >= 120))
         return caught, best, txt
 
     def reel_data(self, img):
@@ -2227,7 +2272,22 @@ def read_card_text(crop):
         if a.size == 0 or a.shape[1] < 80 or a.shape[0] < 24:
             return '', 0.0
         t, sc, _ = _OCR_MOD[0].ocr_region(a)
-        return (t or '').strip(), float(sc or 0.0)
+        t = (t or '').strip()
+        if not t:
+            # 第一遍读不出来：卡片白字高 20~40px，两字名（银鲳）常常整条被判成"没有文字"。
+            # 用字形包围盒裁紧 + 放大 2 倍再读一次（实测能把银鲳救回来）。
+            cnt, _area, box = card_glyphs(a)
+            if cnt >= 2 and box is not None:
+                bx0, by0, bx1, by1 = box
+                c = a[max(0, by0 - 2):min(a.shape[0], by1 + 2),
+                      max(0, bx0 - 2):min(a.shape[1], bx1 + 2)]
+                if c.size:
+                    big = cv2.resize(c, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+                    t2, sc2, _ = _OCR_MOD[0].ocr_region(big)
+                    t = (t2 or '').strip()
+                    sc = sc2 if t else sc
+        t = OCR_FIX.get(t, t)
+        return t, float(sc or 0.0)
     except Exception:
         return '', 0.0
 
