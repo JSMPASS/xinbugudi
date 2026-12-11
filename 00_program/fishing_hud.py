@@ -3295,8 +3295,29 @@ def main():
     return 0
 
 
+def _log_crash(tag, text):
+    try:
+        with open(os.path.join(RUN_DIR, 'hud_crash.log'), 'a', encoding='utf-8') as f:
+            f.write('\n=== %s %s ===\n%s' % (tag, time.strftime('%Y-%m-%d %H:%M:%S'), text))
+    except Exception:
+        pass
+
+
+def _thread_crash_hook(args):
+    """子线程里没接住的异常记进 hud_crash.log。
+
+    这些线程（热键/捕捉/喂食/跳跃/走路/Worker）的 run() 是死循环 + 具体异常处理，
+    万一漏出一种异常，线程会静默退出——功能"突然不动了"却查不到原因。
+    """
+    import traceback
+    _log_crash('thread:' + (args.thread.name if args.thread else '?'),
+               ''.join(traceback.format_exception(args.exc_type, args.exc_value,
+                                                 args.exc_traceback)))
+
+
 if __name__ == '__main__':
     try:
+        threading.excepthook = _thread_crash_hook
         sys.exit(main())
     except Exception:
         import traceback
