@@ -21,6 +21,7 @@ import cv2
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 
 TPL_TEXT = None
 TPL_WORDS = []          # 多个可行动作：拾取 / 采摘
@@ -51,7 +52,7 @@ def _load_tpl():
     global TPL_TEXT, TPL_WORDS
     if not TPL_WORDS:
         for name in ('tpl_pickup_text.png', 'tpl_pick_text.png'):
-            p = os.path.join(HERE, 'templates', name)
+            p = os.path.join(HERE, '模板', name)
             if os.path.exists(p):
                 TPL_WORDS.append(screen.load(p, cv2.IMREAD_GRAYSCALE))
         TPL_TEXT = TPL_WORDS[0] if TPL_WORDS else None
@@ -80,6 +81,21 @@ def _find(img, box):
 def find_pickup(img, th=None):
     """只在提示条范围内找（快，几毫秒）。"""
     return _find(img, SEARCH)
+
+
+def find_pickup_roi(img):
+    """img 就是 SEARCH 这一块的截图（用 grab_rect 抓的），返回**全屏坐标**。
+
+    为什么单独开一个：抓全屏 2560x1440 要 27~57ms，抓 SEARCH 这块 750x180 只要 3~5ms；
+    拾取是一直在轮询的线程，省下来的就是这一条线程的 CPU。
+    """
+    if img is None or img.size == 0:
+        return None
+    box = _find(img, (0, 0, img.shape[1], img.shape[0]))
+    if box is None:
+        return None
+    ox, oy = SEARCH[0], SEARCH[1]
+    return (box[0] + ox, box[1] + oy, box[2] + ox, box[3] + oy)
 
 
 def find_pickup_full(img, th=None):

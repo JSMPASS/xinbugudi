@@ -157,16 +157,20 @@ def find_beach_badge(img, th=BEACH_TH):
 import screen
 
 GOLD_BOX = screen.box((500, 180, 2150, 1150))      # 徽标只出现在角色附近
+GOLD_SCALE = 0.5        # 半分辨率匹配：90ms → 29ms，得分 1.00 → 0.93
 _gold_tpl = None
 
 
-def find_gold_badge(img, th=0.75):
+def find_gold_badge(img, th=0.75, offset=(0, 0)):
     """金色圆钮徽标（捕捉/赶海共用）。
 
     历史教训：
       1) 用整块模板认图案 —— 图案随生物种类变化，第二种就认不出（实测 0.81）
       2) 只按面积/圆度找金色块 —— 世界里的金色花朵/金币会误报
     最终用**金色轮廓的形状模板**匹配：外形固定、与图案无关、还能排除其它金色物。
+
+    img 允许只是 GOLD_BOX 那一块（调用方用 grab_rect 抓，省约 40ms 全屏抓取）；
+    offset 是这块在屏幕上的左上角，返回坐标会加回去。
     """
     global _gold_tpl
     if _gold_tpl is None:
@@ -175,21 +179,21 @@ def find_gold_badge(img, th=0.75):
             _gold_tpl = screen.load(p, cv2.IMREAD_GRAYSCALE)
     if _gold_tpl is None or img is None:
         return False, None, 0.0
-    x1, y1, x2, y2 = GOLD_BOX
-    h, w = img.shape[:2]
-    roi = img[min(y1, h):min(y2, h), min(x1, w):min(x2, w)]
-    if roi.size == 0:
+    if img.size == 0:
         return False, None, 0.0
-    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     hh, s, v = cv2.split(hsv)
     mask = ((hh > 18) & (hh < 35) & (s > 140) & (v > 170)).astype(np.uint8) * 255
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-    tpl = _gold_tpl
-    if mask.shape[0] < tpl.shape[0] or mask.shape[1] < tpl.shape[1]:
+    # 模板与画面同步降到半分辨率，尺度才对得上（重标定 2026-12-11）
+    small = cv2.resize(mask, None, fx=GOLD_SCALE, fy=GOLD_SCALE)
+    tpl = cv2.resize(_gold_tpl, None, fx=GOLD_SCALE, fy=GOLD_SCALE)
+    if small.shape[0] < tpl.shape[0] or small.shape[1] < tpl.shape[1]:
         return False, None, 0.0
-    r = cv2.matchTemplate(mask, tpl, cv2.TM_CCOEFF_NORMED)
+    r = cv2.matchTemplate(small, tpl, cv2.TM_CCOEFF_NORMED)
     _, mx, _, loc = cv2.minMaxLoc(r)
-    pos = (x1 + loc[0] + tpl.shape[1] // 2, y1 + loc[1] + tpl.shape[0] // 2)
+    pos = (int(offset[0] + (loc[0] + tpl.shape[1] / 2) / GOLD_SCALE),
+           int(offset[1] + (loc[1] + tpl.shape[0] / 2) / GOLD_SCALE))
     return float(mx) >= th, pos, float(mx)
 
 

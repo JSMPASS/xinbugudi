@@ -22,7 +22,7 @@ for _p in (_HERE, os.path.join(_HERE, '..', '01_探路')):
         sys.path.insert(0, _p)
 
 import chop_bot_v2 as core
-from pickup_detect import find_pickup, find_pickup_full
+from pickup_detect import find_pickup_roi, find_pickup_full, SEARCH as PICKUP_BOX
 
 # 由 fishing_hud.pickup_on() 换上真正的分类日志写入函数
 _log = lambda *a, **k: None
@@ -35,6 +35,7 @@ FULL_EVERY = 2.0        # 全屏兜底间隔（秒）
 class AutoPickup(threading.Thread):
     def __init__(self, on_event=None, poll=0.05, pause_when=None):
         super().__init__(daemon=True)
+        self.name = 'AutoPickup'
         self.stop_evt = threading.Event()
         self.on_event = on_event
         self.poll = poll
@@ -42,6 +43,7 @@ class AutoPickup(threading.Thread):
         self.count = 0
 
     def run(self):
+        core.low_priority()
         holding = False
         held_since = 0.0
         last_full = 0.0
@@ -54,14 +56,20 @@ class AutoPickup(threading.Thread):
                 continue
 
             try:
-                img = core.grab()
+                # 只抓提示条那一块（全屏 27~57ms -> 局部 3~5ms）；
+                # 这条线程是常开的，全屏抓屏是它 CPU 高的唯一原因。
+                img = core.grab_rect(*PICKUP_BOX)
             except Exception:
                 time.sleep(0.3)
                 continue
 
-            box = find_pickup(img)
+            box = find_pickup_roi(img)
             if not box and (time.monotonic() - last_full) > FULL_EVERY:
-                box = find_pickup_full(img)
+                # 兜底：提示偶尔会出现在别处，2 秒整屏确认一次
+                try:
+                    box = find_pickup_full(core.grab())
+                except Exception:
+                    box = None
                 last_full = time.monotonic()
 
             now = time.monotonic()

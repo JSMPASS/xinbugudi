@@ -30,7 +30,7 @@ sys.path.insert(0, HERE)
 
 import chop_bot_v2 as core
 from chop_bot_v2 import (grab, stop_requested, is_admin, foreground_exe,
-                         focus_game, user32)
+                         focus_game, user32, low_priority)
 from bite_detector import BiteDetector
 from bite_state import BiteTracker
 import fishing_full as ff
@@ -98,12 +98,12 @@ BTN_ALT = 0x4C4C4C
 
 FONT_NAME = 'Microsoft YaHei'
 
-TPL_DIR = os.path.join(HERE, 'templates')
-RUN_DIR = os.path.join(HERE, '_runs')
+TPL_DIR = os.path.join(HERE, '模板')
+RUN_DIR = os.path.join(HERE, '_运行记录')
 from auto_pickup import AutoPickup
 import auto_pickup as _ap
 import stamina_detect as stamina
-from jump_detect import jump_ready
+import jump_detect as jump
 import detect_actions as acts
 
 PICKUP = {'th': None, 'worker': None}
@@ -112,10 +112,20 @@ import rarity_util as rar
 import rarity_table as rtab
 
 CORNER = screen.box((2300, 1230, 2500, 1400))
+JUMP_BOX = screen.box(jump.BOX)      # 右侧黄色跳跃钮：只抓这一块
 PAD = 40
 # 实测：非钓鱼画面 0.390，真收线 0.88–1.00。原来 0.55 太松，
 # 走路时右下角扫过场景会误判成"在收线"，于是按住鼠标打断玩家瞄准抛竿。
 TPL_TH = 0.72
+# 收线轮单独一条阈值。2026-12-11 用两段录像逐帧量过（2560x1440）：
+#   待机（右下角是鱼竿）      0.21~0.38
+#   收线中（右下角是收线轮）  0.45~0.79，而且**经常掉到 0.67/0.69**
+# 原来共用一个 0.72：真收线轮一半的帧过不了阈值 → 掉到 0.69 就算"信号消失"，
+# 连续 12 帧（1.6 秒）超时后退出收线，红线刚亮起来时已经在待命里干等 ——
+# 表现就是"按了一下长按就再也没有操作"。
+CORNER_WHITE = 0.13     # 转轮区白像素占比下限（沙滩最高 0.11 / 真收线 0.17~0.19）
+REEL_TH = 0.55
+HOOK_TPL = 0.50      # 咬钩的模板分下限（沙滩 0.42 / 真咬钩 0.59~0.67 之间）
 BITE_GOLD = 0.15      # 右下角金色占比 >= 这个值 = 咬钩提示（实测 0.004 vs 0.47）
 
 CONFIG = {
@@ -130,6 +140,11 @@ CONFIG = {
     'hold_tick': 0.06,
     'catch_check_sec': 2.5,   # 收线结束后观察左下角图标的时长
 }
+
+# 砍树/挖矿：一次动作里按住左键的总时长（不是挥一下的时长）。
+# 砍树按实测 8 秒会多挥一下，创作者要求减一秒 → 7 秒；挖矿保持 8 秒。
+HOLD_SEC_CHOP = 7.0
+HOLD_SEC_MINE = 8.0
 
 WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_longlong, wt.HWND, wt.UINT,
                              wt.WPARAM, wt.LPARAM)
@@ -247,10 +262,31 @@ def is_self_foreground():
         return False
 
 
-_TRACE = os.path.join(HERE, '_runs', 'paint_trace.log')
+def foreground_state():
+    """前台三态：'game' 游戏 / 'self' 自己的 HUD / 'away' 别的窗口。
+
+    切屏暂停靠这个分：'self' 只把游戏抢回前台，'away' 一律停手不抢
+    —— 抢前台等于把用户 alt-tab 出去的游戏又拽回来，表现就是"暂停没生效"。
+    """
+    if foreground_exe().lower() == CONFIG['target_exe'].lower():
+        return 'game'
+    return 'self' if is_self_foreground() else 'away'
+
+
+_TRACE = os.path.join(HERE, '_运行记录', 'paint_trace.log')
+
+
+_TRACE_ON = os.environ.get('HUD_TRACE') == '1'
 
 
 def _trace(msg):
+    """排障开关：设 HUD_TRACE=1 才写。
+
+    以前每次都写：每次重绘开/写/关一次文件，8 次/秒，一天刷出 10MB
+    （paint_trace.log 实测 26 万行），纯属自己耗自己。
+    """
+    if not _TRACE_ON:
+        return
     try:
         with open(_TRACE, 'a', encoding='utf-8') as f:
             f.write('%s %s\n' % (time.strftime('%H:%M:%S'), msg))
@@ -276,6 +312,19 @@ def load_tpl(name):
 TPL_REEL = load_tpl('tpl_reel.png')
 TPL_ROD = load_tpl('tpl_rod_icon.png')
 TPL_HOOK = load_tpl('tpl_bite_hook.png')     # 右下角金圈鱼钩 = 鱼咬钩了
+# 左侧"获得物品"卡片：拾取卡、上鱼卡各一张，匹配取最高分。
+# 之前是用"白像素数"选帧，海面白浪比卡片白得多（卡片 1.5k / 浪花 14k~25k），
+# 结果经常把浪花送进 OCR —— 60% 的"没认出文字"都是这么来的。
+# 卡片只认"文字那一块"（跳过左边的物品图标）。
+# 2026-12-11 实测：卡片外观有四五种（拾取卡、上鱼卡、捕捉卡、黄昏大图标卡……），
+# 模板匹配每加一种就要加一张模板、还要试多个尺度，仍然会漏；而直接对文字区做 OCR：
+#   3 张真卡片全部认出（碎贝壳 / 心鸟蛤 / 裸掌盾牌蟹），11 张空景**一次都没出字**。
+# 卡片文字箱：高度取 136~236 这一档，实测 8 种真卡片（珊瑚枝/黄脚立/裸掌盾牌蟹/
+# 碎贝壳/心鸟蛤/银鲳/遮目鱼/沙丁鱼）全部一次认出，11 张空景全空。
+# 早先"先 A 后 B 认两次"的做法在这里退化成一次：开销减半，效果不变。
+CARD_TEXT_BOX = (110, 136, 490, 236)
+CARD_TRIES = 3                          # 最多认 3 次（含触发瞬间那次）
+CARD_GAP = 0.2                          # （保留常量，实际间隔由下面的 0.1 秒轮询控制）
 
 
 def corner_score(img, tpl):
@@ -302,9 +351,9 @@ def fish_state(img):
     return ('sea' if sr >= sd else 'fresh'), conf
 
 
-# 上鱼判定区域：钓上来后**左侧会弹出鱼名卡片**（鱼图标 + 名字，实测 y≈780-880、
-# x≈30-480）。原来取 y1140-1440 是错的，那块只有 Q/C/Enter 提示。
-BL = screen.box((0, 600, 900, 1120))
+# 上鱼判定区域：钓上来后**左侧会弹出鱼名卡片**（鱼图标 + 名字，实测 y≈760-840、
+# x≈120-420）。2026-12-11 创作者在截图上圈了这块：只认框里的字，别整块大区域乱认。
+BL = screen.box((20, 645, 510, 1050))
 # 阈值按实测 catch.log 标定：真上鱼 0.43-0.78，没上鱼 0.098 —— 中间取 0.25
 CATCH_TH = 0.25
 
@@ -329,25 +378,90 @@ def bl_ratio(a, b, th=25):
     return float((d > th).mean())
 
 
-def red_line(img):
-    """自适应红线判据：用当帧自身的红色优势度，不写死色相。
+def yellow_line(img, band=(0.30, 0.65)):
+    """黄线判据：收线过程中鱼线会从白变**黄**（2026-12-11 创作者确认：金黄=黄线，不是金线）。
 
-    收紧要点（都是现场会误判的来源）：
-      - 排除贴边/HUD 区域：屏幕左上角是我方悬浮窗（有红色"停止"按钮）
-      - 面积上限：鱼线 656 长 × ~4 宽 ≈ 2600，超过 6000 的是色块不是线
-      - 细长度：area/长边 ≤ 4.0（原来 6.0 会把细长色带也算进来）
-      - 颜色纯度：连通域内平均 redness ≥ 90
+    游戏里的三态是 白 / 红 / 黄：
+      白、黄 → 长按（原代码 "线白/黄，保持长按" 就是这个意思）
+      红     → 高频点按
+    所以这个函数**不参与动作判定**，只用来记状态、给排障日志提供依据
+    （"某一段到底是没红、还是根本没线"一眼能分清）。
+
+    黄 = 亮、B 明显低于 G/R，且是 2~3px 细长连通域。
     """
     h, w = img.shape[:2]
-    b, g, r = cv2.split(img.astype(np.int16))
+    y1, y2 = int(h * band[0]), int(h * band[1])
+    sub = img[y1:y2]
+    b, g, r = cv2.split(sub.astype(np.int16))
+    hi = (r > 140) & (g > 100) & (b < 120) & ((g - b) > 45) & ((r - g) > -40)
+    if hi.sum() < 150:
+        return False, 0.0
+    m = hi.astype(np.uint8) * 255
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(m, 8)
+    best = 0.0
+    for i in range(1, num):
+        area = float(stats[i, cv2.CC_STAT_AREA])
+        L = float(max(stats[i, cv2.CC_STAT_WIDTH], stats[i, cv2.CC_STAT_HEIGHT]))
+        if L < 200 or area / L > 8.0 or area < 200:
+            continue
+        best = max(best, L)
+    return best >= 200, best
+
+
+RED_CONTRAST = 45.0     # 线的红度要比周围背景高这么多（夕阳水面 6~15，真红线 86~87）
+
+
+def _contrast_ok(redness, labels, i, top, left, bh, bw, red_mean, need=RED_CONTRAST):
+    """线的红色必须明显高出周围一圈背景。
+
+    2026-12-11 夕阳录像：整片水面被染红，红度 50~60、饱和度 115，"红度/粗细"这些
+    老条件全部满足 → 收线时满屏都是"红线"，判据乱跳。真红线红度 103~130、
+    比周围高 86~87，加这一条就能把水面挡掉。
+    """
+    pad = 25
+    h, w = redness.shape
+    t0, l0 = max(0, top - pad), max(0, left - pad)
+    t1, l1 = min(h, top + bh + pad), min(w, left + bw + pad)
+    patch = redness[t0:t1, l0:l1].astype(np.float32)
+    comp = (labels[t0:t1, l0:l1] == i)
+    n_comp = int(comp.sum())
+    n_ring = patch.size - n_comp
+    if n_ring < 50:
+        return True
+    # 用"整块和 - 组件和"算周围平均，避免每次都做 25x25 膨胀（那样每次调用多 12ms）
+    ring_mean = (float(patch.sum()) - red_mean * n_comp) / n_ring
+    return (red_mean - ring_mean) >= need
+
+
+def red_line(img, band=(0.18, 0.70)):
+    """红线判据：当帧自身的红色优势度，不写死色相。
+
+    2026-12-11 用录像逐帧量过（1920x1080 录制 → 放大到 2560x1440 再判）：
+      红线帧  长边 840~1050，粗细 area/L 3.4~4.2，R 216~223，平均 redness 67~100
+      白线帧  同阈值下**没有任何细长红色连通域**
+    红线是 2~3px 的细线，被水面/抗锯齿打断成一截截：原来只做 OPEN 没有 CLOSE，
+    最长的一段只有几十像素，L>=200 永远过不了 —— 这就是"红线没识别、不点按"的原因。
+
+    只扫画面中段（默认 18%~70% 高）：鱼线只会出现在这段，全屏扫一次 59ms，
+    裁掉上下两块后约 30ms，收线时每秒能多点十几次。上方两块 HUD 也因此自动排除。
+
+    收紧要点（都是现场会误判的来源）：
+      - 粗细上限：area/长边 <= 8（角色红身是 30000/330 ≈ 90，早被这一条挡掉）
+      - 颜色纯度：平均 R >= 150 且平均 redness >= 60（白线 redness ≈ 0）
+    """
+    h, w = img.shape[:2]
+    y1, y2 = int(h * band[0]), int(h * band[1])
+    sub = img[y1:y2]
+    b, g, r = cv2.split(sub.astype(np.int16))
     redness = r - np.maximum(g, b)
-    hi = redness > 60
+    hi = (redness > 45) & (r > 150)
     if hi.sum() < 200:
         return False, 0.0
     m = (hi.astype(np.uint8)) * 255
-    # 抹掉左上角的悬浮窗区域，别把自己的红色按钮当鱼线
-    m[:int(h * 0.16), :int(w * 0.22)] = 0
-    m[:int(h * 0.12), int(w * 0.66):] = 0      # 右上功能键
+    # 先接断点再除杂点：反了的话 2px 细线会被 OPEN 直接啃没
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
     num, labels, stats, _ = cv2.connectedComponentsWithStats(m, 8)
     best = 0.0
@@ -356,23 +470,62 @@ def red_line(img):
         bw = float(stats[i, cv2.CC_STAT_WIDTH])
         bh = float(stats[i, cv2.CC_STAT_HEIGHT])
         L = max(bw, bh)
-        if area < 100 or L < 200 or area > 8000:
+        if area < 60 or L < 200:
             continue
-        if area / L > 6.0:            # 太"厚"的不是线（角色红身是 87~120）
+        if area / L > 8.0:            # 太"厚"的不是线（角色红身 ≈ 90）
             continue
-        # 颜色纯度：真鱼线是亮红，傍晚水面是暗红棕，靠这一条分开
-        sel = labels[stats[i, cv2.CC_STAT_TOP]:stats[i, cv2.CC_STAT_TOP] + int(bh),
-                     stats[i, cv2.CC_STAT_LEFT]:stats[i, cv2.CC_STAT_LEFT] + int(bw)] == i
+        top, left = stats[i, cv2.CC_STAT_TOP], stats[i, cv2.CC_STAT_LEFT]
+        bh_i, bw_i = int(bh), int(bw)
+        sel = labels[top:top + bh_i, left:left + bw_i] == i
         if not sel.any():
             continue
-        px = img[stats[i, cv2.CC_STAT_TOP]:stats[i, cv2.CC_STAT_TOP] + int(bh),
-                 stats[i, cv2.CC_STAT_LEFT]:stats[i, cv2.CC_STAT_LEFT] + int(bw)][sel]
+        # 只统计**真过了红色阈值**的像素：CLOSE 会把断点之间的背景补进来，
+        # 直接统计整块会把平均 redness 稀释掉（实测 78 → 44），红线又判没了
+        sel = sel & hi[top:top + bh_i, left:left + bw_i]
+        if sel.sum() < 40:
+            continue
+        px = sub[top:top + bh_i, left:left + bw_i][sel]
         r_mean = float(px[:, 2].mean())
         red_mean = float((px[:, 2].astype(np.int16) - np.maximum(px[:, 1], px[:, 0])).mean())
-        if r_mean < 165 or red_mean < 80:
+        if r_mean < 150 or red_mean < 60:
+            continue
+        if not _contrast_ok(redness, labels, i, top, left, bh_i, bw_i, red_mean):
             continue
         best = max(best, L)
-    return best >= 200, best
+
+    if best >= 200:
+        return True, best
+
+    # 第二遍：红线**连在红色物体上**时（红沙滩、角色红身、红珊瑚），
+    # 整块会被上面那条"粗细 <= 8"挡掉 —— 2026-12-11 的 13-39-21 录像就是这样：
+    # 最大红块 26 万像素、粗细 300+，而线只有 566 像素长，判据全灭。
+    # 做法：把"厚块"用形态学开运算拿掉，剩下的细残差就是线。
+    thick = cv2.morphologyEx(m, cv2.MORPH_OPEN,
+                             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    thin = cv2.subtract(m, thick)
+    num2, lab2, st2, _ = cv2.connectedComponentsWithStats(thin, 8)
+    for i in range(1, num2):
+        area = float(st2[i, cv2.CC_STAT_AREA])
+        L = float(max(st2[i, cv2.CC_STAT_WIDTH], st2[i, cv2.CC_STAT_HEIGHT]))
+        if L < 120 or area < 60 or area / L > 6.0:
+            continue
+        top, left = st2[i, cv2.CC_STAT_TOP], st2[i, cv2.CC_STAT_LEFT]
+        bh_i, bw_i = int(st2[i, cv2.CC_STAT_HEIGHT]), int(st2[i, cv2.CC_STAT_WIDTH])
+        sel = ((lab2[top:top + bh_i, left:left + bw_i] == i)
+               & hi[top:top + bh_i, left:left + bw_i])
+        if sel.sum() < 30:
+            continue
+        px = sub[top:top + bh_i, left:left + bw_i][sel]
+        if float(px[:, 2].mean()) < 140:
+            continue
+        red_mean2 = float((px[:, 2].astype(np.int16)
+                           - np.maximum(px[:, 1], px[:, 0])).mean())
+        if red_mean2 < 50:
+            continue
+        if not _contrast_ok(redness, lab2, i, top, left, bh_i, bw_i, red_mean2):
+            continue
+        best = max(best, L)
+    return best >= 120, best
 
 
 def find_fish(img):
@@ -418,8 +571,9 @@ def find_fish(img):
 ACTIONS = [
     ('fishing', '钓鱼', True),      # 第三项：已实现
     ('chop', '砍树', True),
-    ('catch', '捕捉/赶海', True),      # 金色徽标一套判据，不再分两个按钮
+    ('mine', '挖矿', True),         # 和砍树同一套：Tab 切镐斧 → 左键 5 下
     ('water', '浇水', True),
+    ('catch', '捕捉/赶海', True),      # 金色徽标一套判据，不再分两个按钮
     ('pickup', '拾取', True),
     ('feed', '进食', True),
     ('walk', '行走', True),
@@ -427,12 +581,13 @@ ACTIONS = [
 ]
 ACTION_LABEL = {k: v for k, v, _ in ACTIONS}
 BIND_H = 56 + 30 * len(ACTIONS) + 46
-NORMAL_H = 168
+NORMAL_H = 210          # 四组按钮：58 + 4*36 + 8
 
 GROUPS = [
     ('钓鱼', ['fishing']),
-    ('采集', ['chop', 'catch', 'water', 'pickup']),
-    ('辅助', ['feed', 'walk', 'jump', 'keys']),
+    ('采集', ['chop', 'mine', 'catch', 'pickup']),
+    ('种植', ['water']),
+    ('辅助', ['feed', 'walk', 'jump']),
 ]
 
 BTN_ROW_W = 92
@@ -459,7 +614,8 @@ def round_fill(hdc, x, y, w, h, r, color):
       # 键位面板高度：动作行 + 恢复默认行
 DEFAULT_KEYS = {'fishing': 0x71, 'chop': 0x72, 'catch': 0x73,
                 'pickup': 0x74, 'feed': 0x75,
-                'walk': 0x76, 'jump': 0x77, 'water': 0x78}   # F2..F9
+                'walk': 0x76, 'jump': 0x77, 'water': 0x78,
+                'mine': 0x79}   # F2..F10
 KEY_PATH = os.path.join(HERE, 'keybinds.json')
 
 KEYNAMES = {0x70: 'F1', 0x71: 'F2', 0x72: 'F3', 0x73: 'F4', 0x74: 'F5',
@@ -527,6 +683,7 @@ class Hotkeys(threading.Thread):
 
     def __init__(self, hud):
         super().__init__(daemon=True)
+        self.name = 'Hotkeys'
         self.hud = hud
         self.stop_evt = threading.Event()
         self.prev = {}
@@ -572,6 +729,8 @@ class Hotkeys(threading.Thread):
                     break
                 for act, kv in keys.items():
                     if kv == vk:
+                        # 记一条：以后"按了没反应"能立刻分出是键没收到，还是动作自己失败了
+                        log_event('系统', '热键 %s → %s' % (key_name(vk), ACTION_LABEL.get(act, act)))
                         self.hud.toggle_action(act)
                         break
             time.sleep(0.03)
@@ -584,6 +743,7 @@ class CatchMonitor(threading.Thread):
 
     def __init__(self, hud, action='catch', finder=None, name='捕捉'):
         super().__init__(daemon=True)
+        self.name = 'CatchMonitor'
         self.hud = hud
         self.action = action
         self.finder = finder or acts.find_catch_badge
@@ -592,6 +752,7 @@ class CatchMonitor(threading.Thread):
         self.last = 0.0
 
     def run(self):
+        low_priority()
         while not self.stop_evt.is_set() and not stop_requested():
             if not self.hud.on.get(self.action):
                 time.sleep(0.25)
@@ -600,13 +761,14 @@ class CatchMonitor(threading.Thread):
                 time.sleep(0.1)
                 continue
             try:
-                img = grab()
+                # 只抓角色附近那一块（grab_rect 约 3ms，全屏要 47ms）
+                img = core.grab_rect(*acts.GOLD_BOX)
             except Exception:
                 time.sleep(0.3)
                 continue
-            # 只在中段找徽标：实测出现位置 y≈520/664，都落在 15%~85% 内，
-            # 面积减到 70%，模板匹配从 106ms 降到约 70ms
-            ok, pos, score = self.finder(img)
+            # 只在中段找徽标：实测出现位置 y≈520/664，都落在 15%~85% 内
+            ok, pos, score = self.finder(
+                img, offset=(acts.GOLD_BOX[0], acts.GOLD_BOX[1]))
             now = time.time()
             if not ok:
                 # 每 2 秒记一次当前最高分，判断是"没认出来"还是"根本没在跑"
@@ -621,8 +783,13 @@ class CatchMonitor(threading.Thread):
                 # 先排除"堆肥完成"那枚金圆（内含对勾）——它长得像捕捉/赶海标记，
                 # 实测会被误点，点完什么都不发生还占掉冷却。
                 try:
-                    bad, _, bad_s = acts.find_compost_badge(img, roi=(pos[0], pos[1], 90, 90))
-                    if bad and bad_s >= score - 0.02:
+                    roi = (pos[0] - acts.GOLD_BOX[0] - 45,
+                           pos[1] - acts.GOLD_BOX[1] - 45, 90, 90)
+                    bad, _, bad_s = acts.find_compost_badge(img, roi=roi)
+                    # 容差从 0.02 放到 0.10：金徽标改半分辨率匹配后，堆肥场景的金分
+                    # 从 ~1.00 掉到 0.783，堆肥分 0.728，原来那 0.02 的容差就不成立了。
+                    # 实测：堆肥 0.783/0.728 会跳过；真捕捉 0.970/0.396、赶海 0.847/0.638 不跳过。
+                    if bad and bad_s >= score - 0.10:
                         if now - getattr(self, '_skip_log', 0) > 3.0:
                             self._skip_log = now
                             log_event(self.name, '跳过堆肥徽标（%.2f）' % bad_s)
@@ -630,7 +797,8 @@ class CatchMonitor(threading.Thread):
                 except Exception:
                     pass
                 # 左键点徽标（不是 F）：点到图标上才会触发捕捉/赶海
-                core.click_at(pos[0], pos[1])
+                with core.input_guard():
+                    core.click_at(pos[0], pos[1], tag='捕捉徽标')
                 _BADGE_LAST[0] = now
                 # 抓到的生物也会弹名字卡片，等一下再 OCR 并记入统计
                 threading.Thread(
@@ -639,7 +807,7 @@ class CatchMonitor(threading.Thread):
                     daemon=True).start()
                 log_event(self.name, '标记出现（%.2f）已左键点击 @%d,%d' % (score, pos[0], pos[1]))
                 self.hud.set(status=self.name, detail=f'标记出现（{score:.2f}）→ 点击')
-            time.sleep(0.15)
+            time.sleep(0.10)      # 0.15→0.10：抓屏降到 3ms 后，单轮约 140ms
 
 
 class WaterRoutine(threading.Thread):
@@ -651,6 +819,7 @@ class WaterRoutine(threading.Thread):
 
     def __init__(self, hud):
         super().__init__(daemon=True)
+        self.name = 'WaterRoutine'
         self.hud = hud
         self.stop_evt = threading.Event()
         self._tpl = None
@@ -696,6 +865,8 @@ class WaterRoutine(threading.Thread):
         time.sleep(0.35)
 
         n = 0
+        # 浇水要一直按住左键，整段独占输入：否则捕捉线程点一下徽标就会把它松开
+        core.INPUT_LOCK.acquire()
         core._mouse(0, 0, core.MOUSEEVENTF_LEFTDOWN)     # 浇水是按住不放
         SELF_HELD['lmb'] = True
         try:
@@ -710,21 +881,36 @@ class WaterRoutine(threading.Thread):
         finally:
             core._mouse(0, 0, core.MOUSEEVENTF_LEFTUP)   # 无论怎么退出都要松开
             SELF_HELD['lmb'] = False
+            core.INPUT_LOCK.release()
         secs = int(n * 0.1)
         log_event('浇水', '结束，共按住 %d 秒' % secs)
         self.hud.set(status='浇水结束', detail='共浇水 %d 秒' % secs)
 
 
 class ChopRoutine(threading.Thread):
-    """砍树：按 Tab 开工具栏 → 点斧镐 → 挥砍三下。"""
+    """Tab 开工具栏 → 点斧镐/镐斧 → **长按左键**固定时长（砍树/挖矿同一套）。
 
-    def __init__(self, hud):
+    2026-12-11 按创作者录像实测（14-01-07 砍树、14-01-31 挖矿）：
+      按 Tab 开环 → 选斧镐（约 3 秒）→ 长按左键后角色连续挥动，
+      约 3 秒一轮（砍树 3 下、挖矿 3~4 下），对象碎掉/倒下后松手即可。
+    所以不再"点 N 下"，改成一次长按 3.0 秒。
+    """
+
+    def __init__(self, hud, key='chop', label='砍树', hold_sec=None):
         super().__init__(daemon=True)
+        self.name = 'ChopRoutine' if key == 'chop' else 'MineRoutine'
         self.hud = hud
+        self.key = key
+        self.label = label
+        self.hold_sec = hold_sec if hold_sec else (HOLD_SEC_CHOP if key == 'chop' else HOLD_SEC_MINE)
 
     def run(self):
+        label = self.label
+        # 整段（Tab→选工具→长按→松开）独占输入，期间捕捉/收线不许插一下左键，
+        # 否则长按会被打断成"只挥了一下"（2026-12-11 实测过）
+        core.INPUT_LOCK.acquire()
         try:
-            self.hud.set(status='砍树', detail='按 Tab 打开工具栏')
+            self.hud.set(status=label, detail='按 Tab 打开工具栏')
             core.tap(0x09, 0.05)          # Tab
             # 工具环有展开动画，抓早了只有 0.5 分；重试到认出来为止
             ok, pos, score = False, None, 0.0
@@ -734,10 +920,10 @@ class ChopRoutine(threading.Thread):
                 if ok:
                     break
             if not ok:
-                log_event('砍树', '工具栏里没找到斧镐/镐斧（最好 %.2f）' % score)
-                self.hud.set(status='砍树', detail=f'没找到斧镐/镐斧（{score:.2f}）')
+                log_event(label, '工具栏里没找到斧镐/镐斧（最好 %.2f）' % score)
+                self.hud.set(status=label, detail=f'没找到斧镐/镐斧（{score:.2f}）')
                 return
-            core.click_at(pos[0], pos[1])
+            core.click_at(pos[0], pos[1], tag=label + '选工具')
             time.sleep(0.6)
             # 确认工具环已关闭；没关说明这一下没选中，再点一次
             for _ in range(2):
@@ -746,24 +932,33 @@ class ChopRoutine(threading.Thread):
                     break
                 core.click_at(pos[0], pos[1])
                 time.sleep(0.5)
-            log_event('砍树', 'Tab 切到斧镐（%.2f），开始挥砍' % score)
-            self.hud.set(status='砍树', detail=f'已切到斧镐（{score:.2f}），左键砍 4 次')
-            # 点击前把游戏唤到前台，否则前几下只用于激活窗口、不会挥砍
+            log_event(label, 'Tab 切到斧镐（%.2f）' % score)
+            self.hud.set(status=label, detail=f'已切到斧镐（{score:.2f}），长按左键 {self.hold_sec:.1f}s')
+            # 长按前把游戏唤到前台，否则前几下只用于激活窗口、不会挥动
             try:
                 if foreground_exe().lower() != CONFIG['target_exe'].lower():
                     focus_game()
                     time.sleep(0.2)
             except Exception:
                 pass
-            for i in range(4):
-                if self.hud.stop_evt_check():
-                    break
-                core.click_at(*screen.px(1280, 800))   # 左键点按（按分辨率换算）
-                time.sleep(1.2)               # 挥砍动画约 1 秒，间隔太短会被吞掉
-            log_event('砍树', '左键挥砍 4 次完成')
-            self.hud.set(status='砍树', detail='四次挥砍完成')
+            px, py = screen.px(1280, 800)
+            user32.SetCursorPos(int(px), int(py))
+            time.sleep(0.05)
+            t0 = time.time()
+            core._mouse(0, 0, core.MOUSEEVENTF_LEFTDOWN)
+            try:
+                deadline = t0 + self.hold_sec
+                while time.time() < deadline:
+                    if self.hud.stop_evt_check():
+                        break
+                    time.sleep(0.05)
+            finally:
+                core._mouse(0, 0, core.MOUSEEVENTF_LEFTUP)
+            log_event(label, '长按左键 %.1fs（实际按住 %.1fs）' % (self.hold_sec, time.time() - t0))
+            self.hud.set(status=label, detail='长按 %.1fs 完成' % self.hold_sec)
         finally:
-            self.hud.on['chop'] = False
+            core.INPUT_LOCK.release()
+            self.hud.on[self.key] = False
 
 
 class GameWatchdog(threading.Thread):
@@ -777,6 +972,7 @@ class GameWatchdog(threading.Thread):
 
     def __init__(self, hud):
         super().__init__(daemon=True)
+        self.name = 'GameWatchdog'
         self.hud = hud
         self.stop_evt = threading.Event()
 
@@ -817,11 +1013,12 @@ class FeedMonitor(threading.Thread):
     等不到恢复就只提示"Z 里没食物"，不重试。
     """
 
-    RECOVER_WAIT = 8.0      # 按完后等体力恢复的最长时间
-    COOLDOWN = 15.0         # 两次进食之间的最小间隔（防抖）
+    RECOVER_WAIT = 3.0      # 按完后最多盯 3 秒（原来是 8 秒，那 8 秒里界面一直挂着"已按 Z"）
+    COOLDOWN = 3.0          # 没吃上时多久重试一次（原来 15 秒，等得太久）
 
     def __init__(self, hud):
         super().__init__(daemon=True)
+        self.name = 'FeedMonitor'
         self.hud = hud
         self.stop_evt = threading.Event()
         self.last_press = 0.0
@@ -831,65 +1028,73 @@ class FeedMonitor(threading.Thread):
             if not self.hud.feed_on or not is_admin():
                 time.sleep(0.5)
                 continue
+            # 收线中游戏不让吃（按了也没用，还会打断这一竿）——只有这一种情况让路
             worker = PICKUP.get('worker')
             if worker is not None and getattr(worker, 'reeling', False):
-                time.sleep(0.5)          # 正在搏鱼，别按 Z 打断
+                time.sleep(0.2)
                 continue
+            # 用户口径（2026-12-11）：体力一旦显示 0，补体力是第一要务 ——
+            # 边走边吃、可以打断普通操作；**只有正在收线时例外**：游戏不让吃，
+            # 按了也白按，还会把这一竿打断（见上面的 reeling 检查）。
             try:
-                zero, score = stamina.is_zero(grab())
+                # 只抓体力槽那一小块：全屏 47ms → 局部约 5ms
+                zero, score = stamina.is_zero(core.grab_rect(*stamina.BOX))
             except Exception:
-                time.sleep(0.5)
+                time.sleep(0.3)
                 continue
             if zero is None:            # 模板缺失/槽位不可见
-                time.sleep(0.3)
+                time.sleep(0.2)
                 continue
 
             if not zero:
                 self.zeros = 0
-                time.sleep(0.06)          # 快速轮询：0.12→0.06，反应快一倍
+                time.sleep(0.06)          # 快速轮询：反应快
                 continue
 
-            # 连续 2 次判定为 0 才按（约 0.25 秒确认），避免一帧误判就吃
+            # 连续 2 帧判定为 0 才按（约 0.13 秒确认），避免单帧误判
             self.zeros = getattr(self, 'zeros', 0) + 1
             if self.zeros < 2:
                 time.sleep(0.06)
                 continue
             self.zeros = 0
-            # 体力为 0：冷却期内不再按
+
             now = time.time()
             if now - self.last_press < self.COOLDOWN:
-                time.sleep(0.5)
+                time.sleep(0.1)
                 continue
 
-            # 先确认游戏在前台，否则合成按键会被丢（"按了 Z 体力不变"）
-            try:
-                if foreground_exe().lower() != CONFIG['target_exe'].lower():
-                    focus_game()
-                    time.sleep(0.08)      # 已在前台就不走这里；需要切回时缩短等待
-            except Exception:
-                pass
-            core.tap(0x5A, 0.012)       # Z —— 只按一下，别长按（长按会连吃/进动画）
-            self.last_press = now
-            log_event('进食', '体力为 0，按 Z 进食（只按一次）')
-            self.hud.set(detail='体力为 0，已按 Z 进食（只按一次）')
+            # 游戏不在前台按键会被丢；前台是我们自己的 HUD 时把前台还给游戏
+            # （这不是抢用户的焦点：用户真切到别的程序时 'away' 直接跳过）
+            fg = foreground_state()
+            if fg == 'self':
+                focus_game()
+                time.sleep(0.08)
+            elif fg != 'game':
+                time.sleep(0.2)
+                continue
 
-            # 等恢复；期间不再按 Z
+            core.tap(0x5A, 0.012)       # Z —— 一下就好（长按会连吃/进动画）
+            self.last_press = now
+            log_event('进食', '体力为 0，立刻按 Z 进食（边走边吃，不等手头动作）')
+            self.hud.set(detail='体力为 0，已按 Z 进食（边走边吃）')
+
+            # 盯 3 秒看恢复；没恢复就回去继续轮询，冷却到了会再按一次
             t0 = time.time()
             recovered = False
             while time.time() - t0 < self.RECOVER_WAIT:
                 if not self.hud.feed_on or self.stop_evt.is_set():
                     break
-                time.sleep(0.5)
+                time.sleep(0.2)
                 try:
-                    z2, _ = stamina.is_zero(grab())
+                    z2, _ = stamina.is_zero(core.grab_rect(*stamina.BOX))
                 except Exception:
                     continue
                 if z2 is False:
                     recovered = True
                     break
-            log_event('进食', '体力已恢复' if recovered else '按了 Z 仍为 0，可能没有食物')
+            log_event('进食', '体力已恢复' if recovered else '按了 Z 3 秒仍为 0，稍后重试')
             self.hud.set(detail=('体力已恢复' if recovered else
-                                 '按了 Z 但体力仍是 0：快捷栏 Z 里可能没有食物，请补充'))
+                                 '按了 Z 但体力仍是 0：没有食物就补充，稍后会自动重试'))
 
 
 class JumpMonitor(threading.Thread):
@@ -897,6 +1102,7 @@ class JumpMonitor(threading.Thread):
 
     def __init__(self, hud):
         super().__init__(daemon=True)
+        self.name = 'JumpMonitor'
         self.hud = hud
         self.stop_evt = threading.Event()
         self.last = 0.0
@@ -909,26 +1115,29 @@ class JumpMonitor(threading.Thread):
                 time.sleep(0.2)
                 continue
             try:
-                img = grab()
-                # 有对话框/输入框时绝对不能按空格：空格会被当成打字，
-                # 这正是"一直在输入空格"的来源（2026-12-10 实测）。
-                if ff.ui_blocked(img):
-                    time.sleep(0.3)
-                    continue
-                if foreground_exe().lower() != CONFIG['target_exe'].lower():
-                    time.sleep(0.3)
-                    continue
-                ready, ratio = jump_ready(img)
+                # 只抓跳跃钮那一小块（全屏 27~57ms -> 局部 3ms）；这条线程 0.06s 一轮
+                ratio = jump.jump_ratio(core.grab_rect(*JUMP_BOX))
             except Exception:
                 time.sleep(0.3)
                 continue
-            now = time.time()
-            if ready and ratio >= self.JUMP_TH:
-                self.hits = getattr(self, 'hits', 0) + 1
-            else:
+            if ratio < self.JUMP_TH:
                 self.hits = 0
+                time.sleep(0.06)
+                continue
+            self.hits = getattr(self, 'hits', 0) + 1
+            now = time.time()
             # 连续 2 帧确认，避免一闪而过的黄色物误触发
             if self.hits >= 2 and now - self.last > 0.6:
+                # 真要按空格了才抓整屏：有对话框/输入框时空格会被当成打字（2026-12-10 实测）
+                try:
+                    if ff.ui_blocked(grab()):
+                        time.sleep(0.3)
+                        continue
+                except Exception:
+                    pass
+                if foreground_exe().lower() != CONFIG['target_exe'].lower():
+                    time.sleep(0.3)
+                    continue
                 core.tap(0x20, 0.06)        # Space
                 self.last = now
                 log_event('跳跃', '按钮亮起（%.2f）已按空格' % ratio)
@@ -941,6 +1150,7 @@ class WalkHold(threading.Thread):
 
     def __init__(self, hud):
         super().__init__(daemon=True)
+        self.name = 'WalkHold'
         self.hud = hud
         self.stop_evt = threading.Event()
         self.held = False
@@ -978,8 +1188,8 @@ class WalkHold(threading.Thread):
 
 class Hud:
     def __init__(self):
-        self.w = 470
-        self.h = 168
+        self.w = 540
+        self.h = NORMAL_H
         self.collapsed = False
         self.status = '未开始'
         self.detail = '装备钓竿 → 点「钓鱼」'
@@ -998,6 +1208,10 @@ class Hud:
         self.feed_on = True
         self.font = self._mkfont(16, 600)
         self.font_s = self._mkfont(13, 400)
+        # 双缓冲的内存 DC 复用（窗口尺寸不变就一直用同一块，换尺寸才重建）
+        self._mem_dc = None
+        self._mem_bmp = None
+        self._mem_sz = (0, 0)
         self._proc = WNDPROC(self._wndproc)
         self._create()
 
@@ -1090,9 +1304,10 @@ class Hud:
             self._paint(hwnd)
             return 0
         if msg == WM_TIMER:
-            # 没变化就不重绘：减少重绘次数，闪烁概率随之下降
-            self._dirty = False
-            user32.InvalidateRect(hwnd, None, False)   # 双缓冲下重绘无闪烁，保证按钮区域始终是最新的
+            # 只有内容变了才重绘：原来无条件 120ms 刷一次，空闲时也在画（8 次/秒）
+            if self._dirty:
+                self._dirty = False
+                user32.InvalidateRect(hwnd, None, False)
             return 0
         if msg == WM_LBUTTONDOWN:
             x = (lp & 0xFFFF)
@@ -1128,9 +1343,16 @@ class Hud:
         ps = PAINTSTRUCT()
         user32.BeginPaint(hwnd, ctypes.byref(ps))
         # 双缓冲：全部画在内存 DC，最后一次 BitBlt 上屏（防分层窗口局部重绘闪烁）
-        mem = u32(gdi32.CreateCompatibleDC(ps.hdc))
-        bmp = u32(gdi32.CreateCompatibleBitmap(ps.hdc, self.w, self.h))
-        old_bmp = u32(gdi32.SelectObject(mem, bmp))
+        # 内存 DC/位图**复用**：原来每次重绘都 CreateCompatibleBitmap+DeleteObject，
+        # 8 次/秒在 GDI 里反复申请/释放（实测这份进程 system time > user time）。
+        if self._mem_dc is None or self._mem_sz != (self.w, self.h):
+            if self._mem_dc:
+                gdi32.DeleteDC(self._mem_dc)
+            self._mem_dc = u32(gdi32.CreateCompatibleDC(ps.hdc))
+            self._mem_bmp = u32(gdi32.CreateCompatibleBitmap(ps.hdc, self.w, self.h))
+            gdi32.SelectObject(self._mem_dc, self._mem_bmp)
+            self._mem_sz = (self.w, self.h)
+        mem = self._mem_dc
         hdc = mem
         try:
             round_fill(hdc, 0, 0, self.w, self.h, 12, PANEL_BG)
@@ -1145,7 +1367,7 @@ class Hud:
             round_fill(hdc, 6, 4, 36, 26, 6, 0x2E2E2E)
             self._text(hdc, 10, 6, 30, 22, '⠿', self.font, 0x9AA3AD)
 
-            self._text(hdc, 50, 6, self.w - 60, 24, self.status, self.font, TEXT_MAIN)
+            self._text(hdc, 50, 6, self.w - 348 - 58, 24, self.status, self.font, TEXT_MAIN)
             self._text(hdc, 50, 32, self.w - 60, 20, self.detail, self.font_s, TEXT_DIM)
             if self.lock:
                 lx, ly, lw, lh = self.lock
@@ -1160,12 +1382,15 @@ class Hud:
                 return
             _trace('paint: 普通 h=%d bind=%s' % (self.h, self.bind_mode))
 
-            # 标题栏：统计 / 日志 / 退出 / 收起
-            for name, label in (('update', '更新'), ('tally', '统计'), ('log', '日志'), ('quit', '退出'), ('fold', '收起')):
-                rx = self.w - {'fold': 62, 'quit': 122, 'log': 182, 'tally': 242, 'update': 302}[name]
-                rect = (rx, 5, 56, 22)
+            # 标题栏：键位 / 重启 / 更新 / 统计 / 日志 / 退出 / 收起（右起，48 宽、52 步进）
+            for name, label in (('update', '更新'), ('restart', '重启'), ('log', '日志'),
+                                ('tally', '统计'), ('keys', '键位'), ('fold', '收起'),
+                                ('quit', '退出')):
+                rx = self.w - {'quit': 52, 'fold': 104, 'keys': 156, 'tally': 208,
+                               'log': 260, 'restart': 312, 'update': 364}[name]
+                rect = (rx, 5, 48, 22)
                 round_fill(hdc, rect[0], rect[1], rect[2], rect[3], 6, BTN_ALT)
-                self._text(hdc, rect[0] + 10, rect[1] + 2, 44, 18, label, self.font_s, 0xFFFFFF)
+                self._text(hdc, rect[0] + 7, rect[1] + 2, 40, 18, label, self.font_s, 0xFFFFFF)
                 self.regions.append((name, rect))
 
             # 三组按钮
@@ -1190,9 +1415,6 @@ class Hud:
 
             gdi32.BitBlt(ps.hdc, 0, 0, self.w, self.h, mem, 0, 0, SRCCOPY)
         finally:
-            gdi32.SelectObject(mem, old_bmp)
-            gdi32.DeleteObject(bmp)
-            gdi32.DeleteDC(mem)
             user32.EndPaint(hwnd, ctypes.byref(ps))
 
     def _hit_button(self, lp):
@@ -1283,6 +1505,14 @@ class Hud:
                         open_tally(self)
                     except Exception as e:
                         self.set(detail='打开统计窗失败: %s' % e)
+                elif name == 'restart':
+                    log_event('系统', '点「重启」，换新代码重新启动')
+                    try:
+                        clear_stuck_input()
+                    except Exception:
+                        pass
+                    self.restart()
+
                 elif name == 'keys':
                     try:
                         open_keys(self)
@@ -1291,6 +1521,25 @@ class Hud:
                 elif name in self.on:
                     self.toggle_action(name)
                 return
+
+    def restart(self):
+        """用同一个解释器/脚本重新拉起自己，让改过的代码生效。
+
+        本进程是提权进程，外面（普通权限的终端）杀不掉也起不了，
+        只有它自己能把继任者拉起来 —— 子进程继承管理员权限，不会再弹 UAC。
+        """
+        try:
+            script = os.path.abspath(__file__)
+            subprocess.Popen([sys.executable, script],
+                             cwd=os.path.dirname(script),
+                             close_fds=True,
+                             creationflags=0x00000008)   # DETACHED_PROCESS
+        except Exception as e:
+            self.set(detail='重启失败：%s（请手动重开）' % e)
+            self.invalidate()
+            return
+        time.sleep(0.4)
+        os._exit(0)
 
     def invalidate(self):
         """请求重绘。
@@ -1365,8 +1614,15 @@ class Hud:
             if self.on.get(act):
                 return
             self.on[act] = True
-            self.set(detail='砍树：Tab 切斧镐 → 按 F 砍 4 下')
-            ChopRoutine(self).start()
+            self.set(detail='砍树：Tab 切斧镐 → 长按左键 3 秒')
+            ChopRoutine(self, key='chop', label='砍树').start()
+            return
+        if act == 'mine':
+            if self.on.get(act):
+                return
+            self.on[act] = True
+            self.set(detail='挖矿：Tab 切镐斧 → 长按左键 3 秒')
+            ChopRoutine(self, key='mine', label='挖矿').start()
             return
         if act == 'water':
             if self.on.get(act):
@@ -1469,15 +1725,10 @@ def pickup_on(hud):
 
     def on_event(n, box):
         hud.set(detail=f'自动拾取 {n} 次（框 {box}）')
-        # 拾取/采摘也要计入统计：捡完等卡片出来再 OCR 一次
+        # 拾取/采摘也要计入统计：捡完立刻开始认字
         # （海胆、贝壳这类赶海物都是走 F 拾取，不走金色徽标）
         def _grab_and_read():
-            time.sleep(0.9)
-            try:
-                im = grab()
-            except Exception:
-                return
-            read_harvest_async(im, 'pick_%d' % n, hud)
+            read_harvest_async(None, 'pick_%d' % n, hud)
         threading.Thread(target=_grab_and_read, daemon=True).start()
 
     def busy():
@@ -1514,19 +1765,32 @@ def corner_gold(img):
     return float(gold.mean())
 
 
+def corner_white(img):
+    """右下角区域的白像素占比——收线转轮是亮白的，沙滩上的 Tab 图标不是。"""
+    x1, y1, x2, y2 = CORNER
+    roi = img[y1:y2, x1:x2]
+    if roi.size == 0:
+        return 0.0
+    g = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    return float((g > 200).mean())
+
+
+
+
 class Worker(threading.Thread):
     def __init__(self, hud):
         super().__init__(daemon=True)
+        self.name = 'Worker'
         self.hud = hud
         self.stop_evt = threading.Event()
         self.det = BiteDetector(conf=CONFIG['conf'])
         self.reeling = False          # 收线时让自动拾取让路
 
-    def hold(self, down):
-        core._mouse(0, 0, core.MOUSEEVENTF_LEFTDOWN if down else core.MOUSEEVENTF_LEFTUP)
+    def hold(self, down, tag='收线'):
+        core._mouse(0, 0, (core.MOUSEEVENTF_LEFTDOWN if down else core.MOUSEEVENTF_LEFTUP), tag if down else '')
 
-    def click(self):
-        self.hold(True)
+    def click(self, tag='收线点按'):
+        self.hold(True, tag)
         time.sleep(0.03)
         self.hold(False)
 
@@ -1543,7 +1807,7 @@ class Worker(threading.Thread):
             px, py = 1280, 800
         user32.SetCursorPos(int(px), int(py))
         time.sleep(0.1)
-        self.hold(True)
+        self.hold(True, '抛竿')
         time.sleep(CONFIG['cast_hold'])
         self.hold(False)
         return box is not None
@@ -1594,22 +1858,39 @@ class Worker(threading.Thread):
         return (txt >= 350) or (best >= CATCH_TH), best, txt
 
     def is_reel(self, img):
-        """右下角是否处于"收线轮"状态（即正在搏鱼）。"""
-        if TPL_REEL is None:
+        """右下角是否真的出现"收线转轮"（正在搏鱼）。
+
+        2026-12-11 收紧：只比模板分不够——**沙滩走路时右下角的 Tab 图标也能到 0.69**
+        （阈值 0.50），于是走路时莫名进收线、按住/点左键。现在要求两件事同时成立：
+          · 模板分 >= REEL_TH(0.55)
+          · 转轮区"确实亮着"：右下角白像素占比 >= 0.13（沙滩最高 0.11，真收线 0.17~0.19）
+        实测（0.2 秒/帧）：
+          沙滩走路 255 帧：连续两帧命中 **0 处** → 二帧确认后一次都不会误触发
+          钓鱼收线段：7.2~10.6 秒全程命中 → 正常进入
+        """
+        if TPL_REEL is None or img is None:
             return False
-        return corner_score(img, TPL_REEL) >= TPL_TH
+        if corner_score(img, TPL_REEL) < REEL_TH:
+            return False
+        return corner_white(img) >= CORNER_WHITE
 
     def is_hook(self, img):
         """右下角是否弹出"金圈鱼钩"——鱼咬钩了，必须点一下左键才能开始收线。
 
-        为什么不用模板匹配：这个图标咬钩时会**点亮放大**（有动画），
-        定尺寸模板只能给 0.71（阈值 0.72 差一点），实测直接漏判。
-        改用金色占比，实拍分离度极大：
-          待机 0.004 / 咬钩 0.474~0.498 / 咬钩结束 0.002
+        两个条件都满足才算咬钩（2026-12-11 加第二道，因为**红沙滩上走路会误触发**）：
+          · 金色占比 >= BITE_GOLD   —— 图标亮起来是金色
+          · 鱼钩模板分 >= HOOK_TPL  —— 沙滩/石头只有 0.42，真咬钩 0.59~0.67
+        实测（2560x1440）：
+          真咬钩   金色 0.235~0.307，模板 0.59~0.67
+          红沙滩   金色 0.001~0.015，模板 0.24~0.42
         """
         if img is None:
             return False
-        return corner_gold(img) >= BITE_GOLD
+        if corner_gold(img) < BITE_GOLD:
+            return False
+        if TPL_HOOK is None:
+            return True
+        return corner_score(img, TPL_HOOK) >= HOOK_TPL
 
 
     def run(self):
@@ -1617,6 +1898,7 @@ class Worker(threading.Thread):
 
         用户口径：只在识别到那块变化时才执行操作，其余时候一次都不点。
         """
+        low_priority()
         caught_total = 0
         idle_frames = 0
         reel_hits = 0
@@ -1631,6 +1913,7 @@ class Worker(threading.Thread):
         diag_last = 0.0
         armed = True
         clear_frames = 0
+        paused = False
 
         def release():
             nonlocal holding
@@ -1639,6 +1922,27 @@ class Worker(threading.Thread):
                 holding = False
 
         while not self.stop_evt.is_set() and not stop_requested():
+            fg = foreground_state()
+            if fg != 'game':
+                if fg == 'self':
+                    # 用户点的是我们自己的 HUD（按钮/日志窗）——不算"切走"，
+                    # 把前台还给游戏，不中断收线。
+                    focus_game()
+                else:
+                    # 别的窗口在前台：停手，**不抢前台**（抢了就等于把用户切走的游戏拽回来）
+                    release()
+                    self.reeling = False
+                    if not paused:
+                        paused = True
+                        log_event('钓鱼', '暂停：游戏不在前台（切回自动继续）')
+                    self.hud.set(status='已暂停', detail='游戏不在前台，切回来自动继续')
+                    time.sleep(0.15)      # 暂停期间不抓屏，省 CPU
+                    continue
+            elif paused:
+                paused = False
+                log_event('钓鱼', '恢复：游戏回到前台，继续钓')
+                self.hud.set(detail='游戏回到前台，继续')
+
             img = grab()
             block = ff.ui_blocked(img)
             if block:
@@ -1646,20 +1950,6 @@ class Worker(threading.Thread):
                 self.hud.set(status='已停手', detail=f'{block}，不在这种界面按键')
                 log_event('钓鱼', '停手：%s' % block)
                 break
-            if foreground_exe().lower() != CONFIG['target_exe'].lower():
-                # 如果前台是**我们自己的 HUD**（点了按钮/日志窗），不能说"游戏不在前台"：
-                # 那会把正在进行的收线直接打断（实测：进入收线当秒就停手）。
-                # 这种情况只把前台抢回游戏，不中断状态。
-                if is_self_foreground():
-                    focus_game()
-                elif not focus_game():
-                    release()
-                    self.hud.set(detail='已暂停：游戏不在前台，切回来自动继续')
-                    if time.time() - getattr(self, '_pause_log', 0) > 5:
-                        self._pause_log = time.time()
-                        log_event('钓鱼', '暂停：游戏不在前台（切回自动继续）')
-                    time.sleep(0.2)      # 0.5→0.2，切回来更快接上
-                    continue
 
             # 玩家自己在按（按住左键瞄准蓄力、或在走 W/A/S/D）时，一律不碰输入设备
             # —— 否则会打断蓄力/误抛竿。等玩家松手再继续。
@@ -1696,7 +1986,7 @@ class Worker(threading.Thread):
                             sc = corner_score(img, TPL_REEL) if TPL_REEL is not None else -1
                         except Exception:
                             sc = -1
-                        log_event('钓鱼', '待命中：收线轮得分 %.2f（阈值 %.2f）' % (sc, TPL_TH))
+                        log_event('钓鱼', '待命中：收线轮得分 %.2f（阈值 %.2f）' % (sc, REEL_TH))
                 if self.reeling:
                     idle_frames += 1
                     # 收线轮图标只在进收线那一下闪一下，之后常常认不到（实测 0.36）。
@@ -1772,17 +2062,26 @@ class Worker(threading.Thread):
                 seq_n += 1
 
             is_red, red_len = red_line(img)
-            if is_red != last_red and dbg_log:
-                dbg_log.write(f'{time.strftime("%H:%M:%S")} red={is_red} '
-                              f'len={red_len:.0f} act={"tap" if is_red else "hold"}\n')
-                dbg_log.flush()
+            # 黄线只记录不参与判定：游戏里 白/黄 = 长按，红 = 点按
+            is_yel, yel_len = (False, 0.0) if is_red else yellow_line(img)
+            if is_red != last_red:
+                if is_red:
+                    # 记一条：下次复盘"红线上没上高频点按"直接看这里
+                    log_event('钓鱼', '红线出现（长 %.0f），切高频点按' % red_len)
+                else:
+                    log_event('钓鱼', '红线消失（%s），转长按'
+                              % ('黄线 %.0f' % yel_len if is_yel else '白线'))
+                if dbg_log:
+                    dbg_log.write(f'{time.strftime("%H:%M:%S")} red={red_len:.0f} '
+                                  f'yellow={yel_len:.0f} act={"tap" if is_red else "hold"}\n')
+                    dbg_log.flush()
                 last_red = is_red
 
             if is_red:
                 release()
                 self.click()
                 last_clicks += 1
-                self.hud.set(status='收线：红线高频点按', detail=f'第 {last_clicks} 次')
+                self.hud.set(status='收线：高频点按', detail=f'红线亮，第 {last_clicks} 次')
                 time.sleep(CONFIG['red_tap'])
             else:
                 if not holding:
@@ -1826,7 +2125,7 @@ def user_busy():
 
 # ---------- 分类日志 ----------
 
-LOG_DIR = os.path.join(HERE, '_runs', 'logs')
+LOG_DIR = os.path.join(HERE, '_运行记录', '日志')
 
 
 def log_event(cat, text):
@@ -1850,7 +2149,7 @@ def save_harvest(img):
     if img is None:
         return '(无帧)'
     try:
-        d = os.path.join(HERE, '_runs', '收获')
+        d = os.path.join(HERE, '_运行记录', '收获')
         os.makedirs(d, exist_ok=True)
         name = time.strftime('%H%M%S') + '.png'
         crop = img[BL[1]:BL[3], BL[0]:BL[2]]
@@ -1860,50 +2159,171 @@ def save_harvest(img):
         return '(保存失败)'
 
 
+_OCR_LOGGED = False
+_HARVEST_LOCK = threading.Lock()   # 同一时刻只认一张卡，防止线程堆积抢 CPU
+CARD_WAIT = 10.0                     # 等卡片的最长时间：捕捉要等动作演完才弹卡，5 秒会漏
+
+
+_OCR_MOD = [None]
+
+
+def read_card_text(crop):
+    """从 BL 裁图里认物品名，返回 (文字, 置信度)。只认一个文字箱，一次 OCR。"""
+    if _OCR_MOD[0] is None:
+        import ocr_util
+        _OCR_MOD[0] = ocr_util
+    try:
+        h, w = crop.shape[:2]
+        x0, y0, x1, y1 = CARD_TEXT_BOX
+        a = crop[min(y0, h):min(y1, h), min(x0, w):min(x1, w)]
+        if a.size == 0 or a.shape[1] < 80 or a.shape[0] < 24:
+            return '', 0.0
+        t, sc, _ = _OCR_MOD[0].ocr_region(a)
+        return (t or '').strip(), float(sc or 0.0)
+    except Exception:
+        return '', 0.0
+
+
+def clamp_to_game(x1, y1, x2, y2):
+    """把截图区域裁到游戏窗口内；窗口化时卡片那块可能露在游戏外面（会 OCR 到桌面文字）。
+
+    返回裁剪后的 (x1,y1,x2,y2)，区域几乎不相交时返回 None。
+    """
+    try:
+        hwnd = user32.GetForegroundWindow()
+        r = RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(r)):
+            return None
+        gx1, gy1 = max(int(x1), int(r.left)), max(int(y1), int(r.top))
+        gx2, gy2 = min(int(x2), int(r.right)), min(int(y2), int(r.bottom))
+        if gx2 - gx1 < 120 or gy2 - gy1 < 40:
+            return None
+        return (gx1, gy1, gx2, gy2)
+    except Exception:
+        return None
+
+
 def read_harvest_async(img, shot, hud):
     """OCR 读左侧卡片的物品名/数量。OCR 要 1–3 秒，放线程里做，不卡主循环。"""
     def work():
+        low_priority()
+        global _OCR_LOGGED
+        # 之前是"抢不到就跳过"，连续拾取时后来的几次全被丢掉（日志里 16:26:32/35 两条）。
+        # 改成最多等 3 秒：上一轮刚结束的还能接上，等太久才放弃。
+        # 先在**触发这一瞬间**拍一张：上鱼时卡片已经在屏幕上（存档帧 174133.png 就是
+        # 遮目鱼），可等抢到锁再抓，卡片早消失了 —— 这就是"钓鱼一直认不到"的原因。
+        snap = None
+        try:
+            # 上鱼那一路会把"判定到上鱼的那一帧整屏"传进来，它一定含卡片 —— 直接用它，
+            # 不受线程调度/抢锁影响（实测 180523.png 就是沙丁鱼那张）。
+            if img is not None and getattr(img, 'shape', (0,))[0] >= 1080:
+                _x1, _y1, _x2, _y2 = BL
+                snap = np.ascontiguousarray(img[_y1:_y2, _x1:_x2])
+        except Exception:
+            snap = None
+        if snap is None or snap.size == 0:
+            try:
+                _box = clamp_to_game(*BL)
+                if _box is not None:
+                    snap = core.grab_rect(*_box)
+            except Exception:
+                snap = None
+        if not _HARVEST_LOCK.acquire(timeout=3.0):
+            # 抢不到锁也别整个丢掉：拿手上这一帧认一次，认到就记（连锁捕捉时很常见）
+            try:
+                if snap is not None and snap.size:
+                    t, sc = read_card_text(snap)
+                    if t:
+                        tally_add(rtab.tier_of(t), rtab.canonical(t), src_of(shot))
+                        log_event('收获', '%s ［%s］（顺手认出，卡片 %s）'
+                                  % (rtab.canonical(t), rtab.label(rtab.tier_of(t)), shot))
+                        return
+            except Exception:
+                pass
+            log_event('收获', '跳过：上一次认字还没结束（卡片 %s）' % shot)
+            return
         try:
             import ocr_util
-            # 卡片出现时间不定（实测常晚于收线 1~3 秒），所以先"等卡片"：
-            # 每 0.12 秒抓一帧，看左侧白字像素，一超过 350 就认定卡片来了。
-            best_img, best_w = img, 0
-            if img is not None:
-                x1, y1, x2, y2 = BL
-                best_w = text_pixels(img[y1:y2, x1:x2])
-            deadline = time.time() + 4.0
-            while best_w < 350 and time.time() < deadline:
-                time.sleep(0.12)
+            if not _OCR_LOGGED:
+                _OCR_LOGGED = True
+                log_event('系统', ocr_util.engine_info() or 'OCR 引擎已加载')
+            text, score, tries = '', 0.0, 0
+            seen = []            # [(第几次, 文字区图, OCR 结果)]，失败时存盘查因
+            prev_band = None
+            x1, y1, x2, y2 = BL
+            bx1, by1, bx2, by2 = CARD_TEXT_BOX
+            # 触发瞬间那张先认一次（上鱼时卡片正在屏幕上）
+            if snap is not None and snap.shape[0] > by1 + 30 and snap.shape[1] > bx1 + 80:
+                t2, s2 = read_card_text(snap)
+                tries += 1
+                seen.append((tries, snap[by1:by2, bx1:bx2].copy(), t2))
+                if t2:
+                    text, score = t2, s2
+            # 之后按固定节奏再认几次，不再 0.05 秒一次地"盯屏"。
+            # 抓一次 17ms，0.05 秒一轮 = 30% 单核；改成"睡到点再抓一次"后，
+            # 等待期间几乎不占 CPU，只在真正认字那一下抓一帧。
+            # 节奏按实测卡片 1~3 秒内弹出、单次持续约 1~2 秒来排。
+            delays = (0.9, 1.8)
+            for d in delays:
+                if text or tries >= CARD_TRIES:
+                    break
+                time.sleep(d)
+                if foreground_exe().lower() != CONFIG['target_exe'].lower():
+                    continue            # 游戏不在前台就别抓，否则会认到桌面文字
+                box = clamp_to_game(x1, y1, x2, y2)
+                if box is None:
+                    continue
                 try:
-                    if foreground_exe().lower() != CONFIG['target_exe'].lower():
-                        continue          # 游戏不在前台就别抓，否则会认到桌面文字
-                    im2 = grab()
+                    crop = core.grab_rect(*box)
                 except Exception:
                     break
-                x1, y1, x2, y2 = BL
-                w2 = text_pixels(im2[y1:y2, x1:x2])
-                if w2 > best_w:
-                    best_w, best_img = w2, im2
-            text, score, _ = ocr_util.ocr_region(best_img, BL)
+                # 和上一次认过的那帧比一下：没变就不必再跑一次 OCR（0.4 秒）
+                band = crop[by1:by2, bx1:bx2]
+                if prev_band is not None and prev_band.shape == band.shape:
+                    if float(cv2.absdiff(band, prev_band).mean()) < 2.0:
+                        continue
+                prev_band = band.copy()
+                t2, s2 = read_card_text(crop)
+                tries += 1
+                seen.append((tries, band.copy(), t2))
+                if t2:
+                    text, score = t2, s2
         except Exception as e:
-            text, score = '', 0.0
+            text, score, tries = '', 0.0, 0
             log_event('收获', 'OCR 失败: %s' % e)
             return
+        finally:
+            _HARVEST_LOCK.release()
         text = (text or '').strip()
         if text:
+            # OCR 会把名字读错一两个字（实测：川黎明蟹→胜利黎明蟹、辛贝壳→碎贝壳），
+            # 先用编辑距离纠回表里的写法，再查品质；纠错过程写进日志备查。
+            fixed = rtab.canonical(text)
+            if fixed != text:
+                log_event('收获', '名字纠正：%s → %s' % (text, fixed))
+                text = fixed
             tier = rtab.tier_of(text)      # 按名字查品质表，不依赖卡片颜色
-            bgr, info = (0, 0, 0), {}
-            try:
-                lines = ocr_util.ocr_lines(best_img, BL)
-                # 品质由名字决定（卡片上看不出稀有度，实测确认）
-            except Exception as e:
-                log_event('收获', '判色失败: %s' % e)
-            tally_add(tier, text)
-            log_event('收获', '%s ［%s］（置信度 %.2f，卡片 %s）'
-                      % (text, rtab.label(tier), score, shot))
+            # 原来这里还会再跑一次 ocr_lines(best_img, BL)，结果根本没用到，
+            # 等于每次拾取/上鱼都做两遍 OCR（一遍就 1.2 秒）—— 已删。
+            tally_add(tier, text, src_of(shot))
+            log_event('收获', '%s ［%s］（置信度 %.2f，第 %d 次认出，卡片 %s）'
+                      % (text, rtab.label(tier), score, tries, shot))
             hud.detail = '获得：%s（%s）' % (text, rtab.label(tier))
         else:
-            log_event('收获', '没认出文字（卡片 %s）' % shot)
+            # 把每次认的画面都存下来：只有这样才能事后判断是"卡片没弹"、
+            # "文字区位置不对"还是"OCR 读不出这种字"。
+            try:
+                d = os.path.join(RUN_DIR, '收获')
+                os.makedirs(d, exist_ok=True)
+                ts = time.strftime('%H%M%S')
+                for n, pic, _ in seen:
+                    cv2.imencode('.png', pic)[1].tofile(
+                        os.path.join(d, 'try_%s_%d.png' % (ts, n)))
+            except Exception:
+                pass
+            log_event('收获', '没认出文字（试了 %d 次，卡片 %s，抓帧%s，首帧读到 %r）'
+                      % (tries, shot, '有' if snap is not None else '无',
+                         (seen[0][2] if seen else '')))
             hud.detail = '获得物品（未识别），见卡片 %s' % shot
 
     threading.Thread(target=work, daemon=True).start()
@@ -2284,12 +2704,25 @@ TALLY_LOCK = threading.Lock()
 SESSION_START = time.strftime('%Y-%m-%d %H:%M:%S')
 
 
-def tally_add(tier, name):
+SRC_LABEL = {'fish': '钓鱼', 'catch': '捕捉/赶海', 'pick': '拾取'}
+
+
+def src_of(shot):
+    """按触发来源分组：钓鱼上鱼 / 捕捉赶海 / F 拾取，三本账分开记。"""
+    s = (shot or '')
+    if s.startswith('catch'):
+        return 'catch'
+    if s.startswith('pick'):
+        return 'pick'
+    return 'fish'
+
+
+def tally_add(tier, name, src='fish'):
     name = (name or '').strip()
     if not name:
         return
     with TALLY_LOCK:
-        k = (tier, name)
+        k = (src, tier, name)
         TALLY[k] = TALLY.get(k, 0) + 1
     if tier == 'unknown':
         # 品质表里没有的名字记下来，方便一次性补进 rarity_table.py
@@ -2308,11 +2741,12 @@ def tally_add(tier, name):
 
 
 def tally_rows():
-    """按 金 / 紫 / 白 / 未知 顺序排好返回 [(tier, name, count)]。"""
+    """返回 [(src, tier, name, count)]，先按来源（钓鱼/捕捉/拾取）再按品质排。"""
     order = {'gold': 0, 'purple': 1, 'white': 2, 'unknown': 3}
+    src_order = {'fish': 0, 'catch': 1, 'pick': 2}
     with TALLY_LOCK:
-        items = [(k[0], k[1], v) for k, v in TALLY.items()]
-    items.sort(key=lambda x: (order.get(x[0], 9), -x[2], x[1]))
+        items = [(k[0], k[1], k[2], v) for k, v in TALLY.items()]
+    items.sort(key=lambda x: (src_order.get(x[0], 9), order.get(x[1], 9), -x[3], x[2]))
     return items
 
 
@@ -2320,15 +2754,20 @@ def tally_digest():
     """生成文本汇总（退出时写盘）。"""
     rows = tally_rows()
     lines = ['本次运行统计  开始于 %s' % SESSION_START, '']
-    for tier in ('gold', 'purple', 'white', 'unknown'):
-        grp = [r for r in rows if r[0] == tier]
+    for src in ('fish', 'catch', 'pick'):
+        grp = [r for r in rows if r[0] == src]
         if not grp:
             continue
-        lines.append('【%s】' % rtab.label(tier))
-        for _, name, cnt in grp:
-            lines.append('  %-16s x%d' % (name, cnt))
+        lines.append('== %s（%d 件）==' % (SRC_LABEL[src], sum(r[3] for r in grp)))
+        for tier in ('gold', 'purple', 'white', 'unknown'):
+            sub = [r for r in grp if r[1] == tier]
+            if not sub:
+                continue
+            lines.append('  【%s】' % rtab.label(tier))
+            for _, _, name, cnt in sub:
+                lines.append('    %-16s x%d' % (name, cnt))
     lines.append('')
-    lines.append('合计 %d 件' % sum(r[2] for r in rows))
+    lines.append('合计 %d 件' % sum(r[3] for r in rows))
     return '\n'.join(lines)
 
 
@@ -2340,7 +2779,7 @@ class TallyWindow:
     def __init__(self, hud, x=1000, y=220):
         self.hud = hud
         self.w = self.W
-        self.h = 300
+        self.h = 460
         self.x, self.y = x, y
         self.regions = []
         self.scroll = 0
@@ -2394,20 +2833,27 @@ class TallyWindow:
             self.regions.append(('__close', (self.w - 62, 5, 56, 22)))
 
             rows = tally_rows()
-            total = sum(r[2] for r in rows)
+            total = sum(r[3] for r in rows)
             self._text(hdc, 12, 34, self.w - 24, 20,
                        '开始 %s ｜ 合计 %d 件' % (SESSION_START[11:], total),
                        self.font_s, TEXT_DIM)
 
             y = 60
-            last_tier = None
-            for tier, name, cnt in rows[self.scroll:self.scroll + 9]:
+            last_src = last_tier = None
+            for src, tier, name, cnt in rows[self.scroll:self.scroll + 14]:
+                if src != last_src:
+                    # 三本账分开：钓鱼 / 捕捉赶海 / 拾取
+                    self._text(hdc, 10, y, self.w - 20, 22,
+                               '── %s ──' % SRC_LABEL.get(src, src),
+                               self.font, TEXT_MAIN)
+                    last_src, last_tier = src, None
+                    y += 26
                 if tier != last_tier:
-                    self._text(hdc, 12, y, 120, 18, '【%s】' % rtab.label(tier),
+                    self._text(hdc, 22, y, 120, 18, '【%s】' % rtab.label(tier),
                                self.font_s, rtab.colorref(tier))
                     last_tier = tier
                     y += 22
-                self._text(hdc, 26, y, self.w - 90, 22, name, self.font,
+                self._text(hdc, 34, y, self.w - 100, 22, name, self.font,
                            rtab.colorref(tier))
                 self._text(hdc, self.w - 70, y, 50, 22, 'x%d' % cnt, self.font,
                            rtab.colorref(tier))
@@ -2418,6 +2864,12 @@ class TallyWindow:
             if not rows:
                 self._text(hdc, 20, 80, self.w - 40, 24,
                            '还没有记录。上鱼或采集后会自动统计。', self.font_s, TEXT_DIM)
+            elif len(rows) > 14:
+                self._text(hdc, 12, self.h - 26, self.w - 24, 20,
+                           '共 %d 项，当前第 %d~%d 项（滚轮上下翻）'
+                           % (len(rows), self.scroll + 1,
+                              min(self.scroll + 14, len(rows))),
+                           self.font_s, TEXT_DIM)
 
             gdi32.BitBlt(ps.hdc, 0, 0, self.w, self.h, mem, 0, 0, SRCCOPY)
         finally:
@@ -2777,7 +3229,7 @@ def self_elevate():
 
 def startup_log(msg):
     try:
-        d = os.path.join(HERE, '_runs')
+        d = os.path.join(HERE, '_运行记录')
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, '启动.log'), 'a', encoding='utf-8') as f:
             f.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} pid={os.getpid()} {msg}\n')
@@ -2797,13 +3249,15 @@ def main():
         say('已经有一个悬浮窗在运行，本进程退出（避免多实例抢键鼠）')
         return 0
     # 提权启动会带出一个控制台窗口压在游戏上；让自己把它藏掉。
-    # （pythonw.exe 在这套嵌入式 Python 上不起窗，实测不可用）
+    # **GetConsoleWindow 在 kernel32，不在 user32** —— 原来写成 user32 会抛
+    # AttributeError，被下面的 except 吞掉，控制台就一直亮着（2026-12-11 实测）。
     try:
-        hw = user32.GetConsoleWindow()
+        kernel32.GetConsoleWindow.restype = wt.HWND
+        hw = kernel32.GetConsoleWindow()
         if hw:
             user32.ShowWindow(hw, 0)     # SW_HIDE
-    except Exception:
-        pass
+    except Exception as e:
+        say('隐藏控制台失败: %s' % e)
     if not is_admin():
         say('警告：非管理员，键鼠会被游戏丢弃')
     hud = Hud()
@@ -2820,6 +3274,16 @@ def main():
     CatchMonitor(hud, 'catch', acts.find_gold_badge, '捕捉').start()
         # GameWatchdog(hud).start()  # 临时停用：排查自动退出
 
+    # CPU 自诊断：每 5 秒看一次，超过 40% 就把"哪个线程在吃"写进 系统.log
+    try:
+        import cpudiag
+        cpudiag.start(log_event)
+    except Exception as e:
+        say('CPU 诊断未启用: %s' % e)
+
+    # 左键打点：谁点的、点在哪，都记进 系统.log（查"走路时莫名点左键"用）
+    core.CLICK_HOOK = (lambda tag, x, y:
+                       log_event('系统', '左键 %s @%d,%d' % (tag or '未标注', x, y)))
     say('悬浮窗已创建；快捷键可在窗口里自定义。Ctrl+C 退出。')
     try:
         msg = wt.MSG()

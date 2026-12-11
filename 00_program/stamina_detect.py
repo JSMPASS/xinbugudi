@@ -1,10 +1,20 @@
 # -*- coding: utf-8 -*-
-"""读右下角 Z 食物槽左侧的橙色体力数字，判断是否为零。
+"""读右下角 Z 食物槽左侧的体力：橙色数字 + 弧形槽。
 
-实测（2560x1440）：数字在 (2050,1125)-(2085,1165) 一带，橙色、粗体；
-槽里是食物图标（彩色），右边还有个小数字是**数量**（别混淆）。
+实测（2560x1440，mate 2026-12-11 用 a0010.jpg / ref_stamina0.jpg 量的）：
+  体力槽整块  x 2005..2260  y 1085..1245（数字 + 弧形槽 + Z 键徽标）
+  数字         x 2018..2082  y 1120..1172
+  弧形槽       x 2088..2138  y 1096..1206
+  体力 0（ref_stamina0）：弧形槽米白像素占比 0.000，"0" 字形得分 0.976
+  体力 22（a0010）      ：弧形槽米白像素占比 0.374，"0" 字形得分 0.208
 
-判据：用"0"的字形模板匹配。数字是 0 时得分高；换成其它数字形状不同、得分低。
+判据 = 两个条件同时成立：
+  1) 弧形槽基本是空的（米白占比 < ARC_EMPTY）——满体力时 0.37，0 时 0.00，区分明显
+  2) "0" 字形模板分数 >= TH
+只认字号不认槽的话，"10/20/30" 里的那个 0 会被当成体力为 0，误吃食物；
+只认槽不认字的话，槽位被挡/切屏时背景也会"像是空的"。两个一起用才稳。
+
+抓屏：调用方只抓 BOX 这一块（grab_rect，约 2ms），不要再抓全屏。
 """
 import os
 import sys
@@ -13,13 +23,28 @@ import cv2
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TPL_PATH = os.path.join(HERE, 'templates', 'tpl_stamina_0.png')
+sys.path.insert(0, HERE)
+TPL_PATH = os.path.join(HERE, '模板', 'tpl_stamina_0.png')
 
-# 数字可能出现的搜索窗（比单个字形大，容忍图标位置微动）
 import screen
 
-SEARCH = screen.box((2030, 1110, 2120, 1200))
-TH = 0.70
+# 体力槽整块（按 2560x1440 标定，运行时按分辨率换算）
+BOX = screen.box((2005, 1085, 2260, 1245))
+NUM_ABS = (2010, 1115, 2100, 1185)
+ARC_ABS = (2088, 1096, 2138, 1206)
+
+TH = 0.70             # "0" 字形模板
+ARC_EMPTY = 0.03      # 弧形槽里米白像素占比低于此 = 槽空了
+
+
+def _rel(rect):
+    """绝对坐标 -> 相对 BOX（随分辨率一起换算）。"""
+    x1, y1, x2, y2 = screen.box(rect)
+    return (x1 - BOX[0], y1 - BOX[1], x2 - BOX[0], y2 - BOX[1])
+
+
+NUM = _rel(NUM_ABS)
+ARC = _rel(ARC_ABS)
 
 
 def _load_tpl():
@@ -35,24 +60,46 @@ def orange_mask(img):
     return (((h > 8) & (h < 30) & (s > 120) & (v > 140)).astype(np.uint8)) * 255
 
 
-def is_zero(img, th=TH):
-    """返回 (是否为零, 得分)。模板缺失时返回 (None, 0)。"""
+def _slice(img, rel):
+    x1, y1, x2, y2 = rel
+    h, w = img.shape[:2]
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(w, x2), min(h, y2)
+    if x2 - x1 < 8 or y2 - y1 < 8:
+        return None
+    return img[y1:y2, x1:x2]
+
+
+def arc_fill(crop):
+    """弧形槽里的米白像素占比（0=空，~0.37=满）。"""
+    roi = _slice(crop, ARC)
+    if roi is None:
+        return None
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    s, v = cv2.split(hsv)[1], cv2.split(hsv)[2]
+    return float(((v > 150) & (s < 110)).mean())
+
+
+def is_zero(crop, th=TH):
+    """crop = BOX 区域的截图（不是整屏）。返回 (是否为零, 得分)。"""
     tpl = _load_tpl()
-    if tpl is None:
+    if tpl is None or crop is None:
         return None, 0.0
-    x1, y1, x2, y2 = SEARCH
-    roi = img[y1:y2, x1:x2]
-    if roi.shape[0] < tpl.shape[0] or roi.shape[1] < tpl.shape[1]:
+    num = _slice(crop, NUM)
+    if num is None or num.shape[0] < tpl.shape[0] or num.shape[1] < tpl.shape[1]:
         return None, 0.0
-    score = float(cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED).max())
-    return score >= th, score
+    score = float(cv2.matchTemplate(num, tpl, cv2.TM_CCOEFF_NORMED).max())
+    fill = arc_fill(crop)
+    zero = score >= th and fill is not None and fill < ARC_EMPTY
+    return zero, score
 
 
-def has_orange_digit(img):
-    """该区域是否存在橙色数字（用来判断槽位是否可见）。"""
-    x1, y1, x2, y2 = SEARCH
-    m = orange_mask(img[y1:y2, x1:x2])
-    return float((m > 0).mean())
+def has_orange_digit(crop):
+    """数字区是否存在橙色字形（用来判断槽位是否可见）。"""
+    roi = _slice(crop, NUM)
+    if roi is None:
+        return 0.0
+    return float((orange_mask(roi) > 0).mean())
 
 
 def build_template(source_path):
@@ -82,20 +129,33 @@ def build_template(source_path):
     return tpl
 
 
+def _crop_box(img):
+    """从整张截图里裁出 BOX（自检用；运行时不走这里，直接 grab_rect）。"""
+    x1, y1, x2, y2 = BOX
+    return img[y1:y2, x1:x2]
+
+
 def main():
-    p = os.path.join(HERE, 'ui', 'ref_stamina0.jpg')
+    p = os.path.join(HERE, '..', '01_探路', 'ui', 'ref_stamina0.jpg')
     if not os.path.exists(p):
         print('缺样本', p)
         return 1
     build_template(p)
-    img = cv2.imdecode(np.fromfile(p, np.uint8), cv2.IMREAD_COLOR)
-    big = cv2.resize(img, (2560, 1440))
-    zero, score = is_zero(big)
-    frac = has_orange_digit(big)
-    print(f'模板 -> {TPL_PATH}')
-    print(f'体力为零判定 = {zero}  得分 = {score:.3f}')
-    print(f'橙色像素占比 = {frac:.4f}')
-    ok = bool(zero) and frac > 0.001
+    cases = [(p, True), (os.path.join(HERE, '..', '04_数据集', 'raw', 'a0010.jpg'), False)]
+    ok = True
+    for path, want in cases:
+        img = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            print('缺', path)
+            ok = False
+            continue
+        big = cv2.resize(img, (2560, 1440))
+        crop = _crop_box(big)
+        zero, score = is_zero(crop)
+        fill = arc_fill(crop)
+        print('%-14s 判定=%s 期望=%s 字形分=%.3f 弧形槽米白=%.3f'
+              % (os.path.basename(path), zero, want, score, fill))
+        ok = ok and (bool(zero) == want)
     print('STAMINA', 'PASS' if ok else 'FAIL')
     return 0 if ok else 1
 

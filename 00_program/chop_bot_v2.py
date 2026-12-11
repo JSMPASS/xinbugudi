@@ -13,7 +13,9 @@ v0.3 补上通用导航：撞墙检测（画面零位移）、横移绕行、丢
 急停：F12
 """
 
+import contextlib
 import ctypes
+import threading
 import ctypes.wintypes as wt
 import time
 import sys
@@ -136,7 +138,32 @@ def _send(*inputs):
         raise OSError(f"SendInput failed, err={ctypes.get_last_error()}")
 
 
-def _mouse(dx, dy, flags):
+# 全局输入闸：同一时刻只允许一个线程操作鼠标/键盘。
+# 实测踩过：砍树正在长按左键 7 秒时，捕捉线程点了一下徽标（DOWN+UP），
+# 长按被中途打断，挥砍只砍了一下；反方向也一样（收线时砍树会抢走左键）。
+INPUT_LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def input_guard():
+    """包住"一整段输入动作"（按下→等待→松开），期间别的线程不许插进来。"""
+    INPUT_LOCK.acquire()
+    try:
+        yield
+    finally:
+        INPUT_LOCK.release()
+
+
+# 左键动作打点：谁点的、点在哪，写进 系统.log，方便追"走路时莫名点左键"
+CLICK_HOOK = None          # fn(tag, x, y)；由 fishing_hud 在启动时挂上
+
+
+def _mouse(dx, dy, flags, tag=''):
+    if CLICK_HOOK is not None and flags & MOUSEEVENTF_LEFTDOWN:
+        try:
+            CLICK_HOOK(tag, dx, dy)
+        except Exception:
+            pass
     _send(INPUT(type=INPUT_MOUSE, u=INPUT._U(mi=MOUSEINPUT(int(dx), int(dy), 0, flags, 0, 0))))
 
 
@@ -144,11 +171,12 @@ def move_rel(dx, dy):
     _mouse(dx, dy, MOUSEEVENTF_MOVE)
 
 
-def click_at(x, y):
+def click_at(x, y, tag=''):
     sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
     _mouse(x * 65535 // (sw - 1), y * 65535 // (sh - 1), MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE)
     time.sleep(0.03)
-    _mouse(0, 0, MOUSEEVENTF_LEFTDOWN)
+    # 坐标拼进 tag，日志里就能看到"哪个来源、点在哪"
+    _mouse(0, 0, MOUSEEVENTF_LEFTDOWN, '%s@%d,%d' % (tag, x, y))
     time.sleep(0.05)
     _mouse(0, 0, MOUSEEVENTF_LEFTUP)
 
@@ -236,6 +264,18 @@ def foreground_exe():
 
 # ---------------- 视觉 ----------------
 _sct = mss.mss()
+
+
+def low_priority():
+    """把当前线程降到 BELOW_NORMAL。
+
+    抓屏/匹配/OCR 都是"越勤快越吃 CPU"的活儿，跟游戏抢优先级没意义；
+    降一级后游戏掉帧会明显少，量出来的总 CPU 不变但卡顿感减轻。
+    """
+    try:
+        kernel32.SetThreadPriority(kernel32.GetCurrentThread(), -1)
+    except Exception:
+        pass
 
 
 def grab():

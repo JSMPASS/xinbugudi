@@ -6,6 +6,7 @@
 双击就是"UAC -> 直接跑"，没有中间层。
 """
 import ctypes
+import base64
 import os
 import struct
 import subprocess
@@ -29,8 +30,10 @@ $s.IconLocation = "{PYW},0"
 $s.Description = "星布谷地自动化悬浮窗（需要管理员）"
 $s.Save()
 '''
-    r = subprocess.run(['powershell', '-NoProfile', '-Command', ps],
-                       capture_output=True, text=True)
+    r = subprocess.run(
+        ['powershell', '-NoProfile', '-EncodedCommand',
+         base64.b64encode(ps.encode('utf-16le')).decode('ascii')],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return r.returncode == 0
 
 
