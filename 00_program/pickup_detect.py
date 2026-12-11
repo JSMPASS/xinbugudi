@@ -52,7 +52,7 @@ def _load_tpl():
     global TPL_TEXT, TPL_WORDS
     if not TPL_WORDS:
         for name in ('tpl_pickup_text.png', 'tpl_pick_text.png'):
-            p = os.path.join(HERE, '模板', name)
+            p = os.path.join(screen.find_dir(HERE, '模板', 'templates'), name)
             if os.path.exists(p):
                 TPL_WORDS.append(screen.load(p, cv2.IMREAD_GRAYSCALE))
         TPL_TEXT = TPL_WORDS[0] if TPL_WORDS else None

@@ -8,13 +8,18 @@
   斧镐字形 0.921 @ (1544,860)
 """
 import os
+import sys
 
 import cv2
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TPL_DIR = next((p for p in (os.path.join(HERE, '模板'), os.path.join(HERE, 'templates'))
-                if os.path.isdir(p)), os.path.join(HERE, '模板'))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import screen
+
+TPL_DIR = screen.find_dir(HERE, '模板', 'templates')
 
 _badge = None
 _axe = None

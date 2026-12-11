@@ -14,6 +14,22 @@ import ctypes
 REF_W, REF_H = 2560, 1440
 
 
+def find_dir(base, *names):
+    """按顺序找第一个存在的目录，都没有就返回第一个名字拼出来的路径。
+
+    发布包用 ASCII 目录名（templates / models），开发目录用中文名（模板 / 模型）。
+    2026-12-11 实测：发布包里 stamina_detect / pickup_detect 还写死 '模板'，
+    结果自动进食、自动拾取在别的电脑上完全不触发 —— 统一走这里。
+    """
+    import os
+    for n in names:
+        p = os.path.join(base, n)
+        if os.path.isdir(p):
+            return p
+    return os.path.join(base, names[0])
+
+
+
 def _set_dpi_aware():
     # 2 = PROCESS_PER_MONITOR_DPI_AWARE
     try:

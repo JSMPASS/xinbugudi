@@ -24,9 +24,10 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-TPL_PATH = os.path.join(HERE, '模板', 'tpl_stamina_0.png')
 
 import screen
+
+TPL_PATH = os.path.join(screen.find_dir(HERE, '模板', 'templates'), 'tpl_stamina_0.png')
 
 # 体力槽整块（按 2560x1440 标定，运行时按分辨率换算）
 BOX = screen.box((2005, 1085, 2260, 1245))

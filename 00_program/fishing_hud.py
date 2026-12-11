@@ -98,11 +98,9 @@ BTN_ALT = 0x4C4C4C
 
 FONT_NAME = 'Microsoft YaHei'
 
-# 发布包用 ASCII 目录名（templates/models）——实测 bat 里带中文路径在部分机器上解析失败，
-# 所以两种名字都认，开发目录继续用中文名。
-TPL_DIR = next((p for p in (os.path.join(HERE, '模板'), os.path.join(HERE, 'templates'))
-                if os.path.isdir(p)), os.path.join(HERE, '模板'))
 RUN_DIR = os.path.join(HERE, '_运行记录')
+# 发布包用 ASCII 目录名（templates/models）——两种名字都认，开发目录继续用中文名。
+# 注意：这一行必须在 import screen 之后（2026-12-11 踩过，导入即 NameError）。
 from auto_pickup import AutoPickup
 import auto_pickup as _ap
 import stamina_detect as stamina
@@ -113,6 +111,8 @@ PICKUP = {'th': None, 'worker': None}
 import screen
 import rarity_util as rar
 import rarity_table as rtab
+
+TPL_DIR = screen.find_dir(HERE, '模板', 'templates')
 
 CORNER = screen.box((2300, 1230, 2500, 1400))
 JUMP_BOX = screen.box(jump.BOX)      # 右侧黄色跳跃钮：只抓这一块
