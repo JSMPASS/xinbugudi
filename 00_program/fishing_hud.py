@@ -126,7 +126,10 @@ TPL_TH = 0.72
 # 原来共用一个 0.72：真收线轮一半的帧过不了阈值 → 掉到 0.69 就算"信号消失"，
 # 连续 12 帧（1.6 秒）超时后退出收线，红线刚亮起来时已经在待命里干等 ——
 # 表现就是"按了一下长按就再也没有操作"。
-CORNER_WHITE = 0.13     # 转轮区白像素占比下限（沙滩最高 0.11 / 真收线 0.17~0.19）
+CORNER_WHITE = 0.13      # 转轮区白像素占比（大图标时 0.17~0.19）
+REEL_GOLD = 0.02         # 小鱼收线时图标小一圈、白占比只有 0.05（老判据 0.13 直接否掉→断线）
+REEL_WHITE_MIN = 0.04    # 走黄色兜底时，白占比仍要 >=0.04（静止待机 0.088 但金色 0.003，会被金色挡掉）
+                         # 实测小鱼收线 金 0.043 / 白 0.050 / 咬钩金 0.233~0.308（靠 hook<0.55 排除）     # 转轮区白像素占比下限（沙滩最高 0.11 / 真收线 0.17~0.19）
 REEL_TH = 0.55
 HOOK_TPL = 0.50      # 咬钩的模板分下限（沙滩 0.42 / 真咬钩 0.59~0.67 之间）
 BITE_GOLD = 0.15      # 右下角金色占比 >= 这个值 = 咬钩提示（实测 0.004 vs 0.47）
@@ -1862,6 +1865,24 @@ class Worker(threading.Thread):
         txt = getattr(self, '_best_text', 0)
         return (txt >= 350) or (best >= CATCH_TH), best, txt
 
+    def reel_data(self, img):
+        """返回 (模板分, 白占比, 金色占比, 咬钩模板分)——判定与日志共用。"""
+        if img is None:
+            return 0.0, 0.0, 0.0, 0.0
+        try:
+            rs = float(corner_score(img, TPL_REEL)) if TPL_REEL is not None else 0.0
+        except Exception:
+            rs = 0.0
+        try:
+            hs = float(corner_score(img, TPL_HOOK)) if TPL_HOOK is not None else 0.0
+        except Exception:
+            hs = 0.0
+        try:
+            g = corner_gold(img)
+        except Exception:
+            g = 0.0
+        return rs, corner_white(img), g, hs
+
     def is_reel(self, img):
         """右下角是否真的出现"收线转轮"（正在搏鱼）。
 
@@ -1875,9 +1896,19 @@ class Worker(threading.Thread):
         """
         if TPL_REEL is None or img is None:
             return False
-        if corner_score(img, TPL_REEL) < REEL_TH:
+        rs, white, gold, hook = self.reel_data(img)
+        if rs < REEL_TH:
             return False
-        return corner_white(img) >= CORNER_WHITE
+        # 咬钩那一刻右下角是"大金圈"（金色 0.40~0.49、鱼钩模板 0.59~0.67），
+        # 那不是收线，必须先点一下左键把钩定住，所以这里排除掉。
+        if hook >= HOOK_TPL:
+            return False
+        if white >= CORNER_WHITE:
+            return True
+        # 小鱼收线：图标小一圈，白占比只有 0.05 → 用"黄色光晕 + 有一点白"兜底
+        if gold >= REEL_GOLD and white >= REEL_WHITE_MIN:
+            return True
+        return False
 
     def is_hook(self, img):
         """右下角是否弹出"金圈鱼钩"——鱼咬钩了，必须点一下左键才能开始收线。
@@ -2032,7 +2063,9 @@ class Worker(threading.Thread):
             idle_frames = 0
             if not self.reeling:
                 self.reeling = True
-                log_event('钓鱼', '进入收线（%s）' % ('咬钩提示' if hook else '收线轮'))
+                _rs, _w, _g, _hs = self.reel_data(img)
+                log_event('钓鱼', '进入收线（%s）reel=%.2f 白=%.3f 黄=%.3f hook=%.2f'
+                          % ('咬钩提示' if hook else '收线轮', _rs, _w, _g, _hs))
                 self.hud.set(status='收线中', detail='白/黄=长按，红=高频点按')
                 base_bl = bl_crop(img)
                 time.sleep(0.05)
