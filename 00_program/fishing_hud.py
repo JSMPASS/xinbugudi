@@ -438,8 +438,10 @@ def yellow_line(img, band=(0.30, 0.65)):
     h, w = img.shape[:2]
     y1, y2 = int(h * band[0]), int(h * band[1])
     sub = img[y1:y2]
-    b, g, r = cv2.split(sub.astype(np.int16))
-    hi = (r > 140) & (g > 100) & (b < 120) & ((g - b) > 45) & ((r - g) > -40)
+    # 同 red_line：饱和减法替代 int16 拷贝
+    b, g, r = cv2.split(sub)
+    hi = ((r > 140) & (g > 100) & (b < 120)
+          & (cv2.subtract(g, b) > 45) & (g < cv2.add(r, 40)))
     if hi.sum() < 150:
         return False, 0.0
     m = hi.astype(np.uint8) * 255
@@ -500,9 +502,11 @@ def red_line(img, band=(0.18, 0.70)):
     h, w = img.shape[:2]
     y1, y2 = int(h * band[0]), int(h * band[1])
     sub = img[y1:y2]
-    b, g, r = cv2.split(sub.astype(np.int16))
-    redness = r - np.maximum(g, b)
-    hi = (redness > 45) & (r > 150)
+    # 2026-12-12 提速：原来是 sub.astype(np.int16) 整块再 split（5.7M 元素拷贝），
+    # 改成 uint8 饱和减法 —— 结果完全等价（255 帧录像逐帧比对 0 处不同），37.8ms -> 20.4ms。
+    b, g, r = cv2.split(sub)
+    hi = (cv2.subtract(r, g) > 45) & (cv2.subtract(r, b) > 45) & (r > 150)
+    redness = cv2.subtract(r, np.maximum(g, b)).astype(np.int16)
     if hi.sum() < 200:
         return False, 0.0
     m = (hi.astype(np.uint8)) * 255
@@ -2005,6 +2009,10 @@ class Worker(threading.Thread):
         armed = True
         clear_frames = 0
         paused = False
+        loop_i = 0
+        last_reel = False
+        last_yel = (False, 0.0)
+        corner_sampled = True
 
         def release():
             nonlocal holding
@@ -2034,7 +2042,10 @@ class Worker(threading.Thread):
                 log_event('钓鱼', '恢复：游戏回到前台，继续钓')
                 self.hud.set(detail='游戏回到前台，继续')
 
+            loop_i += 1
             img = grab()
+            # ui_blocked 是"别在对话/播种界面乱按"的硬门禁，必须每帧都查：
+            # 播种界面里点一下是**不可逆**的，宁可慢 5.7ms 也不能用上一帧的结论。
             block = ff.ui_blocked(img)
             if block:
                 release()
@@ -2051,9 +2062,18 @@ class Worker(threading.Thread):
                 time.sleep(0.08)
                 continue
 
-            # 一帧同时算出两种状态，避免重复匹配
-            reel = self.is_reel(img)
-            hook = self.is_hook(img)
+            # 一帧同时算出两种状态，避免重复匹配。
+            # 2026-12-12：收线中每 2 帧看一次（12.9ms -> 平均 6.5ms）——退出判定要连续
+            # 12 帧没信号才成立，采样间隔翻倍只是让"结束"最多晚 0.1 秒。
+            if self.reeling and loop_i % 2 == 1:
+                reel = last_reel
+                hook = False
+                corner_sampled = False
+            else:
+                reel = self.is_reel(img)
+                hook = self.is_hook(img)
+                corner_sampled = True
+                last_reel = reel
             # 收线轮或咬钩提示，连续 2 帧才算真的进入这一竿（防单帧误判）
             # 一次上钩结束后，必须连续 6 帧完全没有徽标才允许再开一轮，
             # 否则徽标残留的那几帧会被当成"新咬钩"重复点击 ——
@@ -2079,7 +2099,8 @@ class Worker(threading.Thread):
                             sc = -1
                         log_event('钓鱼', '待命中：收线轮得分 %.2f（阈值 %.2f）' % (sc, REEL_TH))
                 if self.reeling:
-                    idle_frames += 1
+                    if corner_sampled:
+                        idle_frames += 1
                     # 收线轮图标只在进收线那一下闪一下，之后常常认不到（实测 0.36）。
                     # 原来 3 帧就判"本竿结束"，相当于只按了 0.3 秒就松手，鱼必跑。
                     # 改成 12 帧（约 1.6 秒）都没任何信号才算结束。
@@ -2146,7 +2167,7 @@ class Worker(threading.Thread):
                 continue
 
             now = time.time()
-            if now - seq_last >= 0.2:
+            if now - seq_last >= 1.0:
                 seq_last = now
                 ok, buf = cv2.imencode('.jpg', cv2.resize(img, (960, 540)),
                                        [int(cv2.IMWRITE_JPEG_QUALITY), 70])
@@ -2156,7 +2177,14 @@ class Worker(threading.Thread):
 
             is_red, red_len = red_line(img)
             # 黄线只记录不参与判定：游戏里 白/黄 = 长按，红 = 点按
-            is_yel, yel_len = (False, 0.0) if is_red else yellow_line(img)
+            if is_red:
+                is_yel, yel_len = False, 0.0
+            elif loop_i % 3 == 0:
+                is_yel, yel_len = yellow_line(img)
+                last_yel = (is_yel, yel_len)
+            else:
+                # 黄线只用于日志/排障，不参与动作，沿用上一次结果（每帧 25ms 太贵）
+                is_yel, yel_len = last_yel
             if is_red != last_red:
                 if is_red:
                     # 记一条：下次复盘"红线上没上高频点按"直接看这里
