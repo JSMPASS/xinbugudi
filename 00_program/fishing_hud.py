@@ -115,6 +115,29 @@ import rarity_table as rtab
 TPL_DIR = screen.find_dir(HERE, '模板', 'templates')
 
 CORNER = screen.box((2300, 1230, 2500, 1400))
+
+CORNER_PAD_BOX = None        # 右下角（含 PAD）的绝对坐标，首次用时算出来
+_CORNER_CANVAS = None        # 复用的整帧画布：只把右下角贴进去，其余保持黑色
+
+
+def corner_canvas():
+    """抓右下角一小块，贴进一块复用的整帧画布里返回。
+
+    为什么要这层：咬钩提示只出现在右下角，抓整屏 47ms、抓这一块 10ms；
+    但上层判定（is_reel/is_hook/corner_score…）都按整帧绝对坐标写，
+    所以给它一块"整帧大小、只有角部有内容"的画布，函数一行都不用改。
+    画布其余区域保持黑色 —— 只能用于角部判定，不能当整屏门禁用（那个另抓整帧）。
+    """
+    global CORNER_PAD_BOX, _CORNER_CANVAS
+    if CORNER_PAD_BOX is None:
+        _x1, _y1, _x2, _y2 = CORNER
+        CORNER_PAD_BOX = (max(0, _x1 - PAD), max(0, _y1 - PAD),
+                          min(screen.W, _x2 + PAD), min(screen.H, _y2 + PAD))
+    if _CORNER_CANVAS is None:
+        _CORNER_CANVAS = np.zeros((screen.H, screen.W, 3), np.uint8)
+    _bx1, _by1, _bx2, _by2 = CORNER_PAD_BOX
+    _CORNER_CANVAS[_by1:_by2, _bx1:_bx2] = core.grab_rect(_bx1, _by1, _bx2, _by2)
+    return _CORNER_CANVAS
 JUMP_BOX = screen.box(jump.BOX)      # 右侧黄色跳跃钮：只抓这一块
 PAD = 40
 # 实测：非钓鱼画面 0.390，真收线 0.88–1.00。原来 0.55 太松，
@@ -2010,6 +2033,8 @@ class Worker(threading.Thread):
         clear_frames = 0
         paused = False
         loop_i = 0
+        idle_i = 0
+        last_block = None
         last_reel = False
         last_yel = (False, 0.0)
         corner_sampled = True
@@ -2043,10 +2068,25 @@ class Worker(threading.Thread):
                 self.hud.set(detail='游戏回到前台，继续')
 
             loop_i += 1
-            img = grab()
-            # ui_blocked 是"别在对话/播种界面乱按"的硬门禁，必须每帧都查：
-            # 播种界面里点一下是**不可逆**的，宁可慢 5.7ms 也不能用上一帧的结论。
-            block = ff.ui_blocked(img)
+            # 2026-12-12 提速（咬钩响应）：待命时咬钩提示只出现在右下角，不再每帧抓整屏
+            # （47ms），只抓那一小块（10ms）贴进复用的整帧画布，上层判定函数一行不用改。
+            # 整屏每 4 帧抓一次，供"别在对话/播种界面乱按"的硬门禁使用。
+            if self.reeling:
+                img = grab()
+                ui_frame = img
+            else:
+                idle_i += 1
+                if idle_i % 4 == 1:
+                    img = grab()
+                    ui_frame = img
+                else:
+                    img = corner_canvas()
+                    ui_frame = None
+            if ui_frame is not None:
+                block = ff.ui_blocked(ui_frame)
+                last_block = block
+            else:
+                block = last_block
             if block:
                 release()
                 self.hud.set(status='已停手', detail=f'{block}，不在这种界面按键')
@@ -2069,6 +2109,12 @@ class Worker(threading.Thread):
                 reel = last_reel
                 hook = False
                 corner_sampled = False
+            elif (not self.reeling) and loop_i % 2 == 1:
+                # 待命时"收线轮图标"这条路本来就要连续 2 帧，隔帧看一眼不影响；
+                # 咬钩提示必须每帧看（那是要立刻点的），它只花 0.4ms。
+                reel = last_reel
+                hook = self.is_hook(img)
+                corner_sampled = True
             else:
                 reel = self.is_reel(img)
                 hook = self.is_hook(img)
@@ -2085,7 +2131,10 @@ class Worker(threading.Thread):
             else:
                 clear_frames = 0
             reel_hits = reel_hits + 1 if ((reel or hook) and armed) else 0
-            reeling = reel_hits >= 2
+            # 咬钩提示（金圈 + 鱼钩图标）本身很特异（沙滩金色只有 0.05、真咬钩 0.23~0.31），
+            # 稀有鱼只闪零点几秒，**第一帧命中就直接点**，不再等第二帧确认；
+            # 只有"收线轮图标"那条路仍需连续 2 帧（它会和沙滩 Tab 图标混）。
+            reeling = reel_hits >= 2 or (hook and armed)
 
             if not reeling:
                 if not self.reeling:
@@ -2143,9 +2192,7 @@ class Worker(threading.Thread):
                 log_event('钓鱼', '进入收线（%s）reel=%.2f 白=%.3f 黄=%.3f hook=%.2f'
                           % ('咬钩提示' if hook else '收线轮', _rs, _w, _g, _hs))
                 self.hud.set(status='收线中', detail='白/黄=长按，红=高频点按')
-                base_bl = bl_crop(img)
-                time.sleep(0.05)
-                base_bl = bl_crop(grab()) if base_bl is None else base_bl
+                base_bl = bl_crop(grab())     # 必须是整屏：这一帧可能只是角部画布
                 if hook:
                     # 咬钩提示：必须先点一下左键才开始收线，点完再按住
                     self.click()
