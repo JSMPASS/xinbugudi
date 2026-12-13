@@ -548,7 +548,10 @@ def red_line(img, band=(0.18, 0.70)):
         L = max(bw, bh)
         if area < 60 or L < 200:
             continue
-        if area / L > 8.0:            # 太"厚"的不是线（角色红身 ≈ 90）
+        # 太"厚"的不是线。角色红身 ≈ 90；原来卡在 8.0，但**夕阳/粉紫天空下真红线会被
+        # 泛光和抗锯齿撑到 13~15**（2026-12-13 16:30 录像实测 area/L=14.7，于是整条红线判不出来，
+        # 脚本一直长按、不点按 → 跑鱼）。放到 22 仍能挡住红身（90）这类实心块。
+        if area / L > 22.0:
             continue
         top, left = stats[i, cv2.CC_STAT_TOP], stats[i, cv2.CC_STAT_LEFT]
         bh_i, bw_i = int(bh), int(bw)
