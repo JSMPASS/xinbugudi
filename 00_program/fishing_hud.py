@@ -586,7 +586,13 @@ def red_line(img, band=(0.18, 0.70)):
     for i in range(1, num2):
         area = float(st2[i, cv2.CC_STAT_AREA])
         L = float(max(st2[i, cv2.CC_STAT_WIDTH], st2[i, cv2.CC_STAT_HEIGHT]))
+        # 2026-12-14 岸边实测：红线连在红水/红沙的边缘上时，那条"细残差"是一根
+        # **扁平的横条**（高 10~20px），被当成红线 → 线还是白的却在高频点按，鱼跑了。
+        # 真鱼线是斜的：实测 bbox 宽 218~294、高 80~108（高/长 ≈ 0.3~0.44）。
+        # 所以这里再要一条"竖着也得有 45px"，横条（实测高只有 16px）直接排除。
         if L < 120 or area < 60 or area / L > 6.0:
+            continue
+        if float(st2[i, cv2.CC_STAT_HEIGHT]) < 45:
             continue
         top, left = st2[i, cv2.CC_STAT_TOP], st2[i, cv2.CC_STAT_LEFT]
         bh_i, bw_i = int(st2[i, cv2.CC_STAT_HEIGHT]), int(st2[i, cv2.CC_STAT_WIDTH])
