@@ -1675,6 +1675,7 @@ class Hud:
             else:
                 pickup_off()
                 self.set(detail='拾取：关')
+            log_event('系统', '自动拾取：%s' % ('开' if self.on[act] else '关'))
             return
         if act == 'feed':
             self.on[act] = not self.on[act]
@@ -1769,7 +1770,9 @@ class Hud:
         self.worker.start()
         self.running = True
         self.on['fishing'] = True
-        pickup_on(self)
+        # 2026-12-18：「拾取」是独立开关（只能由 拾取/F5 切换）。
+        # 以前这里无条件 pickup_on(self)，用户把拾取关掉后再开钓鱼就会把拾取线程重新拉起来，
+        # 而按钮还是灰的 → 表现为"拾取关了却还在拾取"。
         self.set(status='钓鱼中')
 
     def stop(self):
@@ -1777,17 +1780,12 @@ class Hud:
             self.worker.stop_evt.set()
         self.running = False
         self.on['fishing'] = False
-        pickup_off()
+        # 同理：停钓鱼不能顺手把拾取也停掉（拾取开着就该一直开着）。
         clear_stuck_input()     # 停的时候也强制松一次，避免留下卡住的左键
         self.set(status='已停止')
 
     def toggle_pickup(self):
-        if PICKUP['th'] is not None:
-            pickup_off()
-            self.set(detail='自动拾取已关闭')
-        else:
-            pickup_on(self)
-            self.set(detail='自动拾取已开启')
+        self.toggle_action('pickup')
 
     def auto_lock(self):
         img = grab()
@@ -2053,6 +2051,8 @@ class Worker(threading.Thread):
         last_reel = False
         last_yel = (False, 0.0)
         corner_sampled = True
+        ui_paused = False
+        ui_reason = ''
 
         def release():
             nonlocal holding
@@ -2104,9 +2104,21 @@ class Worker(threading.Thread):
                 block = last_block
             if block:
                 release()
-                self.hud.set(status='已停手', detail=f'{block}，不在这种界面按键')
-                log_event('钓鱼', '停手：%s' % block)
-                break
+                self.reeling = False
+                if not ui_paused:
+                    ui_paused = True
+                    ui_reason = block
+                    log_event('钓鱼', '暂停：%s（离开界面自动继续）' % block)
+                self.hud.set(status='已暂停', detail=f'{block}，离开界面后自动继续')
+                time.sleep(0.15)
+                continue
+            elif ui_paused:
+                # 2026-12-18：原来这里 break 把 Worker 线程直接打死，
+                # 但 hud.on['fishing']/running 还停在"开"（绿色）→ 界面显示开着却再也不触发，
+                # 只能手动关一次再开一次。改成暂停，界面离开后自动恢复。
+                ui_paused = False
+                log_event('钓鱼', '恢复：已离开%s，继续钓' % (ui_reason or '阻挡界面'))
+                ui_reason = ''
 
             # 玩家自己在按（按住左键瞄准蓄力、或在走 W/A/S/D）时，一律不碰输入设备
             # —— 否则会打断蓄力/误抛竿。等玩家松手再继续。
@@ -2277,6 +2289,12 @@ class Worker(threading.Thread):
         if dbg_log:
             dbg_log.close()
         self.reeling = False
+        if not self.stop_evt.is_set():
+            # 不是 stop() 叫停的（例如 F12 急停）：把 HUD 状态同步为"已停止"，
+            # 否则按钮一直亮着而线程已退出。
+            self.hud.running = False
+            self.hud.on['fishing'] = False
+            self.hud.set(status='已停止', detail='已停止（急停）')
 
 
 SELF_HELD = {'w': False, 'lmb': False}   # 脚本自己按住的键/鼠标
