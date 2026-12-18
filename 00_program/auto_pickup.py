@@ -47,7 +47,13 @@ class AutoPickup(threading.Thread):
         holding = False
         held_since = 0.0
         last_full = 0.0
-        while not self.stop_evt.is_set() and not core.stop_requested():
+        while not self.stop_evt.is_set():
+            if core.stop_requested():
+                if holding:
+                    core.key_up(VK_F)
+                    holding = False
+                time.sleep(0.1)
+                continue
             if self.pause_when and self.pause_when():
                 if holding:
                     core.key_up(VK_F)

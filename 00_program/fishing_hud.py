@@ -310,6 +310,16 @@ def foreground_state():
     return 'self' if is_self_foreground() else 'away'
 
 
+def ensure_game_foreground():
+    """输入前的前台边界：游戏在前台 → True；前台是我们自己的面板 → 把游戏唤回前台再 True；
+    别的窗口在前台 → False（不抢前台）。"""
+    st = foreground_state()
+    if st == 'self':
+        focus_game()
+        st = foreground_state()
+    return st == 'game'
+
+
 _TRACE = os.path.join(HERE, '_运行记录', 'paint_trace.log')
 
 
@@ -838,8 +848,18 @@ class CatchMonitor(threading.Thread):
 
     def run(self):
         low_priority()
-        while not self.stop_evt.is_set() and not stop_requested():
+        while not self.stop_evt.is_set():
+            if stop_requested():
+                time.sleep(0.1)
+                continue
             if not self.hud.on.get(self.action):
+                time.sleep(0.25)
+                continue
+            fg = foreground_state()
+            if fg == 'self':
+                focus_game()
+                fg = foreground_state()
+            if fg != 'game':
                 time.sleep(0.25)
                 continue
             if user_busy():
@@ -878,6 +898,13 @@ class CatchMonitor(threading.Thread):
                         if now - getattr(self, '_skip_log', 0) > 3.0:
                             self._skip_log = now
                             log_event(self.name, '跳过堆肥徽标（%.2f）' % bad_s)
+                        continue
+                except Exception:
+                    pass
+                # 点击前过一遍硬门禁：对话/播种等界面里左键可能推进剧情/操作菜单
+                try:
+                    if ff.ui_blocked(grab()):
+                        time.sleep(0.3)
                         continue
                 except Exception:
                     pass
@@ -931,45 +958,70 @@ class WaterRoutine(threading.Thread):
                 y1 + loc[1] + tpl.shape[0] // 2), float(mx)
 
     def run(self):
-        log_event('浇水', '开启：按 Tab 打开工具环')
-        self.hud.set(status='浇水', detail='按 Tab 打开工具环…')
-        core.tap(0x09, 0.05)             # Tab
-        time.sleep(0.45)
-
-        img = grab()
-        found = self._find_can(img)
-        if not found:
-            log_event('浇水', '工具环里没认出洒水桶，已停止')
-            self.hud.set(status='浇水失败', detail='没认出洒水桶图标')
-            self.hud.on['water'] = False
-            self.hud.invalidate()
-            return
-        pos, score = found
-        core.click_at(pos[0], pos[1])
-        log_event('浇水', '已点选洒水桶（%.2f）@%d,%d' % (score, pos[0], pos[1]))
-        time.sleep(0.35)
-
-        n = 0
-        # 浇水要一直按住左键，整段独占输入：否则捕捉线程点一下徽标就会把它松开
         core.INPUT_LOCK.acquire()
-        core._mouse(0, 0, core.MOUSEEVENTF_LEFTDOWN)     # 浇水是按住不放
-        SELF_HELD['lmb'] = True
         try:
-            while not self.stop_evt.is_set() and not stop_requested():
-                if not self.hud.on.get('water'):
-                    break
-                n += 1
-                if n % 50 == 0:          # 每 5 秒记一条，别刷屏
-                    log_event('浇水', '已持续按住 %d 秒' % int(n * 0.1))
-                    self.hud.set(status='浇水', detail='按住左键浇水 %d 秒' % int(n * 0.1))
-                time.sleep(0.1)
+            # 边界：游戏必须在前台；点面板按钮时前台是我们自己的 HUD → 唤回游戏；别的窗口 → 取消
+            if not ensure_game_foreground():
+                log_event('浇水', '取消：游戏不在前台，不发送按键')
+                self.hud.set(status='浇水已取消', detail='游戏不在前台')
+                return
+            # 硬门禁：对话/剧情/播种建造界面里按 Tab、点左键都可能是不可逆操作
+            try:
+                if ff.ui_blocked(grab()):
+                    log_event('浇水', '取消：对话/剧情界面，不在这种界面按键')
+                    self.hud.set(status='浇水已取消', detail='当前界面不允许按键')
+                    return
+            except Exception:
+                pass
+            log_event('浇水', '开启：按 Tab 打开工具环')
+            self.hud.set(status='浇水', detail='按 Tab 打开工具环…')
+            core.tap(0x09, 0.05)             # Tab
+            time.sleep(0.45)
+            if not self.hud.on.get('water') or stop_requested():
+                log_event('浇水', '已取消')
+                return
+
+            img = grab()
+            found = self._find_can(img)
+            if not found:
+                log_event('浇水', '工具环里没认出洒水桶，已停止')
+                self.hud.set(status='浇水失败', detail='没认出洒水桶图标')
+                return
+            pos, score = found
+            core.click_at(pos[0], pos[1])
+            log_event('浇水', '已点选洒水桶（%.2f）@%d,%d' % (score, pos[0], pos[1]))
+            time.sleep(0.35)
+
+            n = 0
+            # 浇水要一直按住左键，整段独占输入：否则捕捉线程点一下徽标就会把它松开
+            core._mouse(0, 0, core.MOUSEEVENTF_LEFTDOWN)     # 浇水是按住不放
+            SELF_HELD['lmb'] = True
+            try:
+                while not self.stop_evt.is_set() and not stop_requested():
+                    if not self.hud.on.get('water'):
+                        break
+                    if foreground_exe().lower() != CONFIG['target_exe'].lower():
+                        log_event('浇水', '停止：游戏不在前台，已松开左键')
+                        break
+                    n += 1
+                    if n % 50 == 0:          # 每 5 秒记一条，别刷屏
+                        log_event('浇水', '已持续按住 %d 秒' % int(n * 0.1))
+                        self.hud.set(status='浇水', detail='按住左键浇水 %d 秒' % int(n * 0.1))
+                    time.sleep(0.1)
+            finally:
+                core._mouse(0, 0, core.MOUSEEVENTF_LEFTUP)   # 无论怎么退出都要松开
+                SELF_HELD['lmb'] = False
+            secs = int(n * 0.1)
+            log_event('浇水', '结束，共按住 %d 秒' % secs)
+            self.hud.set(status='浇水结束', detail='共浇水 %d 秒' % secs)
         finally:
-            core._mouse(0, 0, core.MOUSEEVENTF_LEFTUP)   # 无论怎么退出都要松开
-            SELF_HELD['lmb'] = False
+            # 线程任何方式退出都要把开关同步成关，避免按钮亮着人没了
+            try:
+                self.hud.on['water'] = False
+                self.hud.invalidate()
+            except Exception:
+                pass
             core.INPUT_LOCK.release()
-        secs = int(n * 0.1)
-        log_event('浇水', '结束，共按住 %d 秒' % secs)
-        self.hud.set(status='浇水结束', detail='共浇水 %d 秒' % secs)
 
 
 class ChopRoutine(threading.Thread):
@@ -995,6 +1047,17 @@ class ChopRoutine(threading.Thread):
         # 否则长按会被打断成"只挥了一下"（2026-12-11 实测过）
         core.INPUT_LOCK.acquire()
         try:
+            if not ensure_game_foreground():
+                log_event(label, '取消：游戏不在前台，不发送按键')
+                self.hud.set(status=label, detail='游戏不在前台，已取消')
+                return
+            try:
+                if ff.ui_blocked(grab()):
+                    log_event(label, '取消：对话/剧情界面，不在这种界面按键')
+                    self.hud.set(status=label, detail='当前界面不允许按键')
+                    return
+            except Exception:
+                pass
             self.hud.set(status=label, detail='按 Tab 打开工具栏')
             core.tap(0x09, 0.05)          # Tab
             # 工具环有展开动画，抓早了只有 0.5 分；重试到认出来为止
@@ -1019,11 +1082,12 @@ class ChopRoutine(threading.Thread):
                 time.sleep(0.5)
             log_event(label, 'Tab 切到斧镐（%.2f）' % score)
             self.hud.set(status=label, detail=f'已切到斧镐（{score:.2f}），长按左键 {self.hold_sec:.1f}s')
-            # 长按前把游戏唤到前台，否则前几下只用于激活窗口、不会挥动
+            # 长按前再确认游戏还在前台：中途被切走就取消，不把游戏硬拽回来
             try:
                 if foreground_exe().lower() != CONFIG['target_exe'].lower():
-                    focus_game()
-                    time.sleep(0.2)
+                    log_event(label, '取消：游戏不在前台，不抢前台')
+                    self.hud.set(status=label, detail='游戏不在前台，已取消')
+                    return
             except Exception:
                 pass
             px, py = screen.px(1280, 800)
@@ -1035,6 +1099,9 @@ class ChopRoutine(threading.Thread):
                 deadline = t0 + self.hold_sec
                 while time.time() < deadline:
                     if self.hud.stop_evt_check():
+                        break
+                    if foreground_exe().lower() != CONFIG['target_exe'].lower():
+                        log_event(label, '停止：游戏不在前台，提前松开左键')
                         break
                     time.sleep(0.05)
             finally:
@@ -1109,7 +1176,10 @@ class FeedMonitor(threading.Thread):
         self.last_press = 0.0
 
     def run(self):
-        while not self.stop_evt.is_set() and not stop_requested():
+        while not self.stop_evt.is_set():
+            if stop_requested():
+                time.sleep(0.1)
+                continue
             if not self.hud.feed_on or not is_admin():
                 time.sleep(0.5)
                 continue
@@ -1154,10 +1224,18 @@ class FeedMonitor(threading.Thread):
             if fg == 'self':
                 focus_game()
                 time.sleep(0.08)
-            elif fg != 'game':
+                fg = foreground_state()
+            if fg != 'game':
                 time.sleep(0.2)
                 continue
 
+            # 硬门禁：对话/输入框界面里 Z 可能被游戏当成确认/打字，不能按
+            try:
+                if ff.ui_blocked(grab()):
+                    time.sleep(0.25)
+                    continue
+            except Exception:
+                pass
             core.tap(0x5A, 0.012)       # Z —— 一下就好（长按会连吃/进动画）
             self.last_press = now
             log_event('进食', '体力为 0，立刻按 Z 进食（边走边吃，不等手头动作）')
@@ -1195,9 +1273,22 @@ class JumpMonitor(threading.Thread):
     JUMP_TH = 0.25      # 实测按钮亮起只有 0.31；0.72 是我设错了，永远不会触发
 
     def run(self):
-        while not self.stop_evt.is_set() and not stop_requested():
+        while not self.stop_evt.is_set():
+            if stop_requested():
+                time.sleep(0.1)
+                continue
             if not self.hud.on.get('jump'):
                 time.sleep(0.2)
+                continue
+            fg = foreground_state()
+            if fg == 'self':
+                focus_game()
+                fg = foreground_state()
+            if fg != 'game':
+                time.sleep(0.2)
+                continue
+            if user_busy():
+                time.sleep(0.1)
                 continue
             try:
                 # 只抓跳跃钮那一小块（全屏 27~57ms -> 局部 3ms）；这条线程 0.06s 一轮
@@ -1241,16 +1332,42 @@ class WalkHold(threading.Thread):
         self.held = False
 
     def run(self):
-        while not self.stop_evt.is_set() and not stop_requested():
+        paused = False
+        while not self.stop_evt.is_set():
+            if stop_requested():
+                if self.held:
+                    core.key_up(0x57)
+                    self.held = False
+                    SELF_HELD['w'] = False
+                    paused = True
+                time.sleep(0.1)
+                continue
             want = bool(self.hud.on.get('walk'))
-            if want and not self.held:
-                # 游戏不在前台时按 W 没用：先右键一次把游戏唤到前台/取得控制权
+            if not want:
+                paused = False
+                if self.held:
+                    core.key_up(0x57)
+                    self.held = False
+                    SELF_HELD['w'] = False
+                time.sleep(0.05)
+                continue
+            try:
+                game_fg = foreground_exe().lower() == CONFIG['target_exe'].lower()
+            except Exception:
+                game_fg = False
+            if not self.held and not paused:
+                # 刚开启：右键把前台唤回游戏，再按住 W（用户按 F7/点面板就是要在游戏里走）
                 try:
-                    if foreground_exe().lower() != CONFIG['target_exe'].lower():
+                    if not game_fg:
                         focus_game()
                         time.sleep(0.1)
+                        game_fg = foreground_exe().lower() == CONFIG['target_exe'].lower()
                 except Exception:
                     pass
+                if not game_fg:
+                    paused = True
+                    time.sleep(0.2)
+                    continue
                 core._mouse(0, 0, 0x0008)        # 右键按下
                 time.sleep(0.05)
                 core._mouse(0, 0, 0x0010)        # 右键抬起
@@ -1259,10 +1376,23 @@ class WalkHold(threading.Thread):
                 self.held = True
                 SELF_HELD['w'] = True
                 log_event('行走', '右键唤前台后开始按住 W')
-            elif not want and self.held:
+            elif not self.held and paused:
+                if not game_fg:
+                    time.sleep(0.15)
+                    continue
+                # 回到游戏自动继续按住 W（不抢前台：等游戏自己变回前台）
+                core.key_down(0x57)
+                self.held = True
+                SELF_HELD['w'] = True
+                paused = False
+                log_event('行走', '恢复：游戏回到前台，继续按住 W')
+            elif self.held and not game_fg:
+                # 别的窗口在前台：松开 W，不要把 W 一直按进别的程序
                 core.key_up(0x57)
                 self.held = False
                 SELF_HELD['w'] = False
+                paused = True
+                log_event('行走', '暂停：游戏不在前台，已松开 W')
             time.sleep(0.05)
         if self.held:
             core.key_up(0x57)
@@ -1641,7 +1771,9 @@ class Hud:
         """给一次性动作（砍树）用：停止条件。"""
         if stop_requested():
             return True
-        return bool(self.worker and self.worker.stop_evt.is_set())
+        # 只认"当前正在运行的钓鱼 Worker"。以前只看 self.worker，
+        # 钓鱼停过一次后旧 worker.stop_evt 一直 set，之后每次砍树长按都会立刻中断。
+        return bool(self.running and self.worker and self.worker.stop_evt.is_set())
 
     def set_bind_mode(self, on):
         """进入键位面板时把窗口拉高，否则动作行会被裁掉。"""
@@ -1781,7 +1913,9 @@ class Hud:
         self.running = False
         self.on['fishing'] = False
         # 同理：停钓鱼不能顺手把拾取也停掉（拾取开着就该一直开着）。
-        clear_stuck_input()     # 停的时候也强制松一次，避免留下卡住的左键
+        # 也不要在这里 clear_stuck_input()：它会松开 F/W，而 F/W 可能是开启中的
+        # 拾取/行走正按着的键（会让它们的"按住中"状态和真实按键对不上）。
+        # Worker 退出循环时会自己松开它按着的左键。
         self.set(status='已停止')
 
     def toggle_pickup(self):
@@ -1815,13 +1949,25 @@ def pickup_on(hud):
         threading.Thread(target=_grab_and_read, daemon=True).start()
 
     def busy():
-        # 砍树整套动作期间（切工具 + 挥 4 下）也让路：
+        # 砍树/挖矿整套动作期间（切工具 + 长按）也让路：
         # 树一倒就会掉东西，掉落物立刻触发拾取，结果变成一边砍一边捡。
-        # 等砍完（on['chop'] 由 ChopRoutine 的 finally 复位）再恢复拾取。
-        if hud.on.get('chop'):
+        # 等砍完（on['chop']/on['mine'] 由 ChopRoutine 的 finally 复位）再恢复拾取。
+        if hud.on.get('chop') or hud.on.get('mine'):
+            return True
+        # 浇水按住左键期间也让路，避免 F 键交互打断浇水
+        if hud.on.get('water'):
             return True
         # 收线时也要让路
-        return bool(getattr(PICKUP.get('worker'), 'reeling', False))
+        if getattr(PICKUP.get('worker'), 'reeling', False):
+            return True
+        # 玩家自己在按键/走 WASD 时不碰输入设备（SELF_HELD 的自动行走 W 不算）
+        if user_busy():
+            return True
+        # 游戏不在前台（含我们自己的 HUD/日志窗在前台）时不要往别的窗口按 F
+        try:
+            return foreground_state() != 'game'
+        except Exception:
+            return True
 
     PICKUP['th'] = AutoPickup(
         on_event=on_event,
@@ -1831,8 +1977,13 @@ def pickup_on(hud):
 
 
 def pickup_off():
-    if PICKUP['th'] is not None:
-        PICKUP['th'].stop_evt.set()
+    th = PICKUP.get('th')
+    if th is not None:
+        th.stop_evt.set()
+        try:
+            th.join(timeout=0.5)     # 等旧线程松开 F 并退出，避免旧线程把新线程的 F 松掉
+        except Exception:
+            pass
         PICKUP['th'] = None
 
 
