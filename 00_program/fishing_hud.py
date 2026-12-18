@@ -1147,6 +1147,10 @@ class GameWatchdog(threading.Thread):
                     self.hud.status = '游戏已退出'
                     self.hud.detail = '脚本自动结束'
                     try:
+                        log_event('系统', '游戏已退出，脚本自动结束')
+                    except Exception:
+                        pass
+                    try:
                         core._mouse(0, 0, core.MOUSEEVENTF_LEFTUP)
                         for vk in (0x46, 0x57, 0x41, 0x53, 0x44):
                             core.key_up(vk)
@@ -1747,6 +1751,7 @@ class Hud:
             script = os.path.abspath(__file__)
             subprocess.Popen([sys.executable, script],
                              cwd=os.path.dirname(script),
+                             env=_restart_child_env(),
                              close_fds=True,
                              creationflags=0x00000008)   # DETACHED_PROCESS
         except Exception as e:
@@ -3402,9 +3407,10 @@ def update_worker(hud):
     # 重启：用当前解释器拉起脚本；失败再退回 pythonw.exe
     script = os.path.join(HERE, 'fishing_hud.py')
     started = False
+    _env = _restart_child_env()
     try:
         import subprocess as _sp
-        _sp.Popen([sys.executable, script])
+        _sp.Popen([sys.executable, script], env=_env)
         started = True
     except Exception:
         try:
@@ -3413,7 +3419,7 @@ def update_worker(hud):
             cand = os.path.join(_d, 'pythonw.exe')
             if not os.path.exists(cand):
                 cand = os.path.join(_d, 'python.exe')
-            _sp.Popen([cand, script])
+            _sp.Popen([cand, script], env=_env)
             started = True
         except Exception:
             pass
@@ -3565,6 +3571,41 @@ def say(msg):
 
 
 _MUTEX = None
+_PREV_ENV = 'PPH_SUCCEED_PID'      # 「重启/更新」的子进程：等旧进程退出后再接管互斥体
+
+
+def _restart_child_env():
+    """给「重启/更新」拉起的子进程带一个环境变量。不能直接跳过互斥体——
+    旧进程还在的那几百毫秒里会同时有两个 HUD 抢键鼠。"""
+    env = os.environ.copy()
+    env[_PREV_ENV] = str(os.getpid())
+    return env
+
+
+def _wait_previous_exit(pid_s, timeout_ms=8000):
+    """等「重启/更新」前的旧进程退出（最多 timeout_ms）。只给上面的子进程用。"""
+    try:
+        pid = int(pid_s)
+    except Exception:
+        return
+    h = None
+    try:
+        kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        kernel32.OpenProcess.restype = wt.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+        kernel32.WaitForSingleObject.restype = wt.DWORD
+        kernel32.CloseHandle.argtypes = [wt.HANDLE]
+        h = kernel32.OpenProcess(0x00100000, False, pid)   # SYNCHRONIZE
+        if h:
+            kernel32.WaitForSingleObject(h, int(timeout_ms))
+    except Exception:
+        pass
+    finally:
+        if h:
+            try:
+                kernel32.CloseHandle(h)
+            except Exception:
+                pass
 
 
 def single_instance():
@@ -3573,8 +3614,13 @@ def single_instance():
     多个实例同时发键鼠会互相打断（一个按住、另一个松开），实测过。
     """
     global _MUTEX
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
+    kernel32.CreateMutexW.restype = wt.HANDLE
     _MUTEX = kernel32.CreateMutexW(None, False, 'Local\\PetitPlanetHudMutex')
-    if kernel32.GetLastError() == 183:      # ERROR_ALREADY_EXISTS
+    err = ctypes.get_last_error()
+    if not _MUTEX:
+        return True       # 互斥体建不出来就别把用户挡在门外
+    if err == 183:        # ERROR_ALREADY_EXISTS
         return False
     return True
 
@@ -3611,8 +3657,12 @@ def main():
             return 0
         say('提权失败：请右键 → 以管理员身份运行')
         return 1
+    wait_pid = os.environ.pop(_PREV_ENV, None)
+    if wait_pid:
+        _wait_previous_exit(wait_pid)     # 「重启/更新」的子进程先等旧进程退干净
     startup_log('启动 admin=True')
-    if False and not single_instance():   # 临时旁路：排查启动即退出
+    if not single_instance():
+        startup_log('退出：已有实例在运行')
         say('已经有一个悬浮窗在运行，本进程退出（避免多实例抢键鼠）')
         return 0
     # 提权启动会带出一个控制台窗口压在游戏上；让自己把它藏掉。
@@ -3639,7 +3689,7 @@ def main():
     WalkHold(hud).start()
     JumpMonitor(hud).start()
     CatchMonitor(hud, 'catch', acts.find_gold_badge, '捕捉').start()
-        # GameWatchdog(hud).start()  # 临时停用：排查自动退出
+    GameWatchdog(hud).start()
 
     # CPU 自诊断：每 5 秒看一次，超过 40% 就把"哪个线程在吃"写进 系统.log
     try:
