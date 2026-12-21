@@ -2247,7 +2247,8 @@ class Worker(threading.Thread):
                 ui_frame = img
             else:
                 idle_i += 1
-                if idle_i % 4 == 1:
+                # 暂停中每帧都整屏复查：界面一消失就能立刻恢复（不用等 4 帧≈0.6s）
+                if idle_i % 4 == 1 or ui_paused:
                     img = grab()
                     ui_frame = img
                 else:

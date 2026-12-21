@@ -247,35 +247,65 @@ def reel():
 
 
 def in_dialogue(img=None):
-    """是否是对话/剧情界面。
+    """是否是对话/剧情界面（底部中央的大块奶油色圆角面板）。
 
-    实测（2026-12-09）：对话时底部会出现大面积奶油色圆角面板，
-    该区域(左下至右中)奶油色占比 0.66-0.69；正常钓鱼画面为 0.000。
-    必须判这个：在对话里按键/点击会推进剧情，属于不可逆的破坏。
+    2026-12-21 重做：原来只看"亮且低饱和"的像素占比，雪地/白沙/亮地面同样满足
+    → 雪地钓鱼被反复误判"对话/剧情界面"。真面板的特征是"同一块奶油色"：
+    低饱和亮像素占 ROI ≥55%，且其中主色占比 ≥72%、亮度波动小。
+    实测 now9 主色 0.95；ref_talk1~3 为 0.93~0.98；雪地 0.14；正常画面 0.14。
+    V 下限从 215 放宽到 160：黄昏/夜晚对话面板实测 V≈197，旧阈值会漏判真对话。
     """
     if img is None:
         img = grab()
     h, w = img.shape[:2]
-    roi = img[int(h * 0.72):int(h * 0.99), int(w * 0.27):int(w * 0.86)]
+    x1, x2 = int(w * 0.27), int(w * 0.74)
+    y1, y2 = int(h * 0.68), int(h * 0.95)
+    roi = img[y1:y2, x1:x2]
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     _, ss, vv = cv2.split(hsv)
-    cream = (ss < 60) & (vv > 215)
-    return float(cream.mean()) > 0.35
+    m = (ss < 70) & (vv > 160)
+    frac = float(m.mean())
+    if frac < 0.55:
+        return False
+    px = roi[m].astype(np.int32)
+    q = (px[:, 0] // 8) * 1024 + (px[:, 1] // 8) * 32 + (px[:, 2] // 8)
+    cnt = np.bincount(q)
+    dom = float(cnt.max()) / float(m.sum())
+    if dom < 0.72:
+        return False
+    return float(vv[m].astype(np.float32).std()) <= 10.0
 
 
-def bottom_pale_ratio(img=None):
-    """底部中央"浅色工具条"占比。
+def plant_bar_visible(img=None):
+    """底部是不是「精准种植/建造」的种子·物品快捷栏（一排米色圆角方格）。
 
-    实测（2026-12-09）：播种界面的种子快捷栏该区域浅色占比 0.433；
-    钓鱼画面三张全是 0.000-0.001。用来判断"当前不是自由游玩状态"。
+    2026-12-21 重做：原 bottom_pale_ratio 只量浅色像素（V>200,S<70），雪地/白沙
+    也是浅色；且格子是半透明米色叠加，不同背景下亮度不同，但底色固定在
+    BGR≈(182,204,210)（now11 白天、verify_now 夜晚实测都是它）。
+    真工具栏：底部 ROI 内该米色占比 ≥12%，且连成 ≥3 个约 70px 宽的圆角方格
+    （now11/verify_now 均为 7 个）。雪地该色占比 0.000；工具环是一整大块，不算。
     """
     if img is None:
         img = grab()
     h, w = img.shape[:2]
-    roi = img[int(h * 0.82):int(h * 0.95), int(w * 0.23):int(w * 0.77)]
-    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    _, ss, vv = cv2.split(hsv)
-    return float(((vv > 200) & (ss < 70)).mean())
+    x1, x2 = int(w * 0.27), int(w * 0.76)
+    y1, y2 = int(h * 0.80), int(h * 0.94)
+    roi = img[y1:y2, x1:x2].astype(np.int16)
+    rh, rw = roi.shape[:2]
+    dist = np.sqrt((roi[:, :, 0].astype(np.float32) - 182) ** 2 +
+                   (roi[:, :, 1].astype(np.float32) - 204) ** 2 +
+                   (roi[:, :, 2].astype(np.float32) - 210) ** 2)
+    mask = (dist < 12)
+    if float(mask.mean()) < 0.12:
+        return False
+    n, _lab, stats, _cent = cv2.connectedComponentsWithStats(mask.astype(np.uint8), 8)
+    cnt = 0
+    for i in range(1, n):
+        _x, _y, cw, ch, area = [int(v) for v in stats[i]]
+        if (0.06 * rw <= cw <= 0.19 * rw and 0.35 * rh <= ch <= 1.1 * rh and
+                0.5 <= cw / max(ch, 1) <= 2.0 and area >= 0.015 * rw * rh):
+            cnt += 1
+    return cnt >= 3
 
 
 def ui_blocked(img=None):
@@ -288,7 +318,7 @@ def ui_blocked(img=None):
         img = grab()
     if in_dialogue(img):
         return '对话/剧情界面'
-    if bottom_pale_ratio(img) > 0.25:
+    if plant_bar_visible(img):
         return '底部工具栏（播种/建造等界面）'
     return None
 
