@@ -3563,15 +3563,19 @@ def update_worker(hud):
             failed.append('%s（%s）' % (rel, e))
             continue
         wrote = False
-        for td in targets:
-            dst = os.path.join(td, rel.replace('/', os.sep))
-            try:
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                with open(dst, 'wb') as f:
-                    f.write(data)
-                wrote = True
-            except Exception as e:
-                failed.append('%s 写 %s 失败：%s' % (rel, td, e))
+        if rel == 'version.txt':
+            # 版本号最后统一写 main SHA；中途失败不能把旧版本号改掉
+            wrote = True
+        else:
+            for td in targets:
+                dst = os.path.join(td, rel.replace('/', os.sep))
+                try:
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    with open(dst, 'wb') as f:
+                        f.write(data)
+                    wrote = True
+                except Exception as e:
+                    failed.append('%s 写 %s 失败：%s' % (rel, td, e))
         if not wrote:
             continue
         got += 1
