@@ -375,6 +375,23 @@ CARD_TEXT_BOX = (110, 136, 490, 236)
 OCR_FIX = {"银鱼": "银鲳"}
 CARD_TRIES = 3                          # 最多认 3 次（含触发瞬间那次）
 CARD_GAP = 0.2                          # （保留常量，实际间隔由下面的 0.1 秒轮询控制）
+# 收线途中判断"鱼是不是已经上来了"只看鱼名那一行：真卡片名字在 BL 内 x≈110~230、y≈165~196；
+# 收线时的白色水花/浪花在 x≥250 的右侧 —— 旧流程用整块 BL 会把水花当字，而等图标消失再找卡
+# 又已经太晚（淡水/普通海鱼约 1 秒就出卡）。这里框死名字行，水花帧 002222/001 实测为 0。
+CARD_NAME_BOX = screen.box((120, 795, 290, 860))
+
+
+def card_name_present(img):
+    """收线途中左侧是否已经出现鱼名卡片（真上鱼）。"""
+    try:
+        x1, y1, x2, y2 = CARD_NAME_BOX
+        region = img[y1:y2, x1:x2]
+        if region is None or region.size == 0:
+            return False
+        gcnt, _area, _box = card_glyphs(region)
+        return gcnt >= 2 and text_pixels(region) >= 350
+    except Exception:
+        return False
 
 
 def corner_score(img, tpl):
@@ -908,9 +925,18 @@ class CatchMonitor(threading.Thread):
                         continue
                 except Exception:
                     pass
-                # 左键点徽标（不是 F）：点到图标上才会触发捕捉/赶海
-                with core.input_guard():
+                # 左键点徽标（不是 F）：点到图标上才会触发捕捉/赶海。
+                # 2026-12-22：不用 with input_guard() 无限等锁（浇水/砍树占着时会等很久；
+                # 等的时候用户把捕捉关了，拿到锁仍然会点一下）。拿不到锁就下一轮重新识别。
+                if not core.INPUT_LOCK.acquire(blocking=False):
+                    time.sleep(0.08)
+                    continue
+                try:
+                    if not self.hud.on.get(self.action) or foreground_state() != 'game':
+                        continue
                     core.click_at(pos[0], pos[1], tag='捕捉徽标')
+                finally:
+                    core.INPUT_LOCK.release()
                 _BADGE_LAST[0] = now
                 # 抓到的生物也会弹名字卡片，等一下再 OCR 并记入统计
                 threading.Thread(
@@ -960,6 +986,9 @@ class WaterRoutine(threading.Thread):
     def run(self):
         core.INPUT_LOCK.acquire()
         try:
+            if self.stop_evt.is_set() or not self.hud.on.get('water'):
+                log_event('浇水', '取消：已关闭')
+                return
             # 边界：游戏必须在前台；点面板按钮时前台是我们自己的 HUD → 唤回游戏；别的窗口 → 取消
             if not ensure_game_foreground():
                 log_event('浇水', '取消：游戏不在前台，不发送按键')
@@ -973,11 +1002,14 @@ class WaterRoutine(threading.Thread):
                     return
             except Exception:
                 pass
+            if self.stop_evt.is_set() or not self.hud.on.get('water'):
+                log_event('浇水', '取消：已关闭')
+                return
             log_event('浇水', '开启：按 Tab 打开工具环')
             self.hud.set(status='浇水', detail='按 Tab 打开工具环…')
             core.tap(0x09, 0.05)             # Tab
             time.sleep(0.45)
-            if not self.hud.on.get('water') or stop_requested():
+            if self.stop_evt.is_set() or not self.hud.on.get('water') or stop_requested():
                 log_event('浇水', '已取消')
                 return
 
@@ -988,9 +1020,15 @@ class WaterRoutine(threading.Thread):
                 self.hud.set(status='浇水失败', detail='没认出洒水桶图标')
                 return
             pos, score = found
+            if self.stop_evt.is_set() or not self.hud.on.get('water'):
+                log_event('浇水', '已取消')
+                return
             core.click_at(pos[0], pos[1])
             log_event('浇水', '已点选洒水桶（%.2f）@%d,%d' % (score, pos[0], pos[1]))
             time.sleep(0.35)
+            if self.stop_evt.is_set() or not self.hud.on.get('water'):
+                log_event('浇水', '已取消')
+                return
 
             n = 0
             # 浇水要一直按住左键，整段独占输入：否则捕捉线程点一下徽标就会把它松开
@@ -1015,10 +1053,12 @@ class WaterRoutine(threading.Thread):
             log_event('浇水', '结束，共按住 %d 秒' % secs)
             self.hud.set(status='浇水结束', detail='共浇水 %d 秒' % secs)
         finally:
-            # 线程任何方式退出都要把开关同步成关，避免按钮亮着人没了
+            # 线程任何方式退出都要把开关同步成关；但已经关掉重开（新线程）时旧线程不许把它关掉
             try:
-                self.hud.on['water'] = False
-                self.hud.invalidate()
+                cur = getattr(self.hud, 'routines', {}).get('water')
+                if cur is None or cur is self:
+                    self.hud.on['water'] = False
+                    self.hud.invalidate()
             except Exception:
                 pass
             core.INPUT_LOCK.release()
@@ -1040,6 +1080,7 @@ class ChopRoutine(threading.Thread):
         self.key = key
         self.label = label
         self.hold_sec = hold_sec if hold_sec else (HOLD_SEC_CHOP if key == 'chop' else HOLD_SEC_MINE)
+        self.stop_evt = threading.Event()
 
     def run(self):
         label = self.label
@@ -1047,6 +1088,9 @@ class ChopRoutine(threading.Thread):
         # 否则长按会被打断成"只挥了一下"（2026-12-11 实测过）
         core.INPUT_LOCK.acquire()
         try:
+            if self.stop_evt.is_set() or not self.hud.on.get(self.key):
+                log_event(label, '取消：已关闭')
+                return
             if not ensure_game_foreground():
                 log_event(label, '取消：游戏不在前台，不发送按键')
                 self.hud.set(status=label, detail='游戏不在前台，已取消')
@@ -1058,12 +1102,18 @@ class ChopRoutine(threading.Thread):
                     return
             except Exception:
                 pass
+            if self.stop_evt.is_set() or not self.hud.on.get(self.key):
+                log_event(label, '取消：已关闭')
+                return
             self.hud.set(status=label, detail='按 Tab 打开工具栏')
             core.tap(0x09, 0.05)          # Tab
             # 工具环有展开动画，抓早了只有 0.5 分；重试到认出来为止
             ok, pos, score = False, None, 0.0
             for attempt in range(6):
                 time.sleep(0.25 if attempt else 0.45)
+                if self.stop_evt.is_set() or not self.hud.on.get(self.key):
+                    log_event(label, '取消：已关闭')
+                    return
                 ok, pos, score = acts.find_axe(grab())
                 if ok:
                     break
@@ -1071,10 +1121,16 @@ class ChopRoutine(threading.Thread):
                 log_event(label, '工具栏里没找到斧镐/镐斧（最好 %.2f）' % score)
                 self.hud.set(status=label, detail=f'没找到斧镐/镐斧（{score:.2f}）')
                 return
+            if self.stop_evt.is_set() or not self.hud.on.get(self.key):
+                log_event(label, '取消：已关闭')
+                return
             core.click_at(pos[0], pos[1], tag=label + '选工具')
             time.sleep(0.6)
             # 确认工具环已关闭；没关说明这一下没选中，再点一次
             for _ in range(2):
+                if self.stop_evt.is_set() or not self.hud.on.get(self.key):
+                    log_event(label, '取消：已关闭')
+                    return
                 nxt = acts.find_axe(grab())
                 if not nxt[0]:
                     break
@@ -1090,27 +1146,47 @@ class ChopRoutine(threading.Thread):
                     return
             except Exception:
                 pass
+            if self.stop_evt.is_set() or not self.hud.on.get(self.key):
+                log_event(label, '取消：已关闭')
+                return
             px, py = screen.px(1280, 800)
             user32.SetCursorPos(int(px), int(py))
             time.sleep(0.05)
             t0 = time.time()
+            was_cancelled = False
             core._mouse(0, 0, core.MOUSEEVENTF_LEFTDOWN)
             try:
                 deadline = t0 + self.hold_sec
                 while time.time() < deadline:
+                    if self.stop_evt.is_set() or not self.hud.on.get(self.key):
+                        was_cancelled = True
+                        log_event(label, '取消：已关闭，松开左键')
+                        break
                     if self.hud.stop_evt_check():
+                        was_cancelled = True
+                        log_event(label, '取消：急停/钓鱼停止，松开左键')
                         break
                     if foreground_exe().lower() != CONFIG['target_exe'].lower():
+                        was_cancelled = True
                         log_event(label, '停止：游戏不在前台，提前松开左键')
                         break
                     time.sleep(0.05)
             finally:
                 core._mouse(0, 0, core.MOUSEEVENTF_LEFTUP)
-            log_event(label, '长按左键 %.1fs（实际按住 %.1fs）' % (self.hold_sec, time.time() - t0))
-            self.hud.set(status=label, detail='长按 %.1fs 完成' % self.hold_sec)
+            elapsed = time.time() - t0
+            if was_cancelled:
+                cur = getattr(self.hud, 'routines', {}).get(self.key)
+                if cur is self:
+                    self.hud.set(status=label + '已取消', detail='已松开左键')
+            else:
+                log_event(label, '长按左键 %.1fs（实际按住 %.1fs）' % (self.hold_sec, elapsed))
+                self.hud.set(status=label, detail='长按 %.1fs 完成' % self.hold_sec)
         finally:
             core.INPUT_LOCK.release()
-            self.hud.on[self.key] = False
+            # 旧线程不许把重新开启的新状态覆盖掉
+            cur = getattr(self.hud, 'routines', {}).get(self.key)
+            if cur is None or cur is self:
+                self.hud.on[self.key] = False
 
 
 class GameWatchdog(threading.Thread):
@@ -1424,6 +1500,7 @@ class Hud:
         self.bind_since = 0.0
         self.bind_target = ACTIONS[0][0]
         self.on = {k: False for k, _, _ in ACTIONS}
+        self.routines = {}           # 正在跑的 砍树/挖矿/浇水 线程，用来支持"再按一次取消"
         self.feed_on = True
         self.font = self._mkfont(16, 600)
         self.font_s = self._mkfont(13, 400)
@@ -1833,29 +1910,39 @@ class Hud:
             self.on[act] = not self.on[act]
             self.set(detail=f'自动捕捉：{"开（标记出现即点击）" if self.on[act] else "关"}')
             return
-        if act == 'chop':
+        if act in ('chop', 'mine'):
+            label = '砍树' if act == 'chop' else '挖矿'
             if self.on.get(act):
+                # 再按一次 = 取消（2026-12-22：以前直接 return，关不掉正在长按的动作）
+                self.on[act] = False
+                th = self.routines.pop(act, None)
+                if th is not None:
+                    th.stop_evt.set()
+                self.set(status=label + '已取消', detail=f'{label}：已取消')
+                self.invalidate()
                 return
             self.on[act] = True
-            self.set(detail='砍树：Tab 切斧镐 → 长按左键 3 秒')
-            ChopRoutine(self, key='chop', label='砍树').start()
-            return
-        if act == 'mine':
-            if self.on.get(act):
-                return
-            self.on[act] = True
-            self.set(detail='挖矿：Tab 切镐斧 → 长按左键 3 秒')
-            ChopRoutine(self, key='mine', label='挖矿').start()
+            hold_sec = HOLD_SEC_CHOP if act == 'chop' else HOLD_SEC_MINE
+            tool = '斧镐' if act == 'chop' else '镐斧'
+            self.set(detail=f'{label}：Tab 切{tool} → 长按左键 {hold_sec:.1f} 秒')
+            th = ChopRoutine(self, key=act, label=label)
+            self.routines[act] = th
+            th.start()
             return
         if act == 'water':
             if self.on.get(act):
                 self.on[act] = False
-                self.set(detail='浇水：关')
+                th = self.routines.pop('water', None)
+                if th is not None:
+                    th.stop_evt.set()
+                self.set(status='浇水已取消', detail='浇水：关')
                 self.invalidate()
                 return
             self.on[act] = True
-            self.set(detail='浇水：Tab 切洒水桶 → 每 0.2s 点一次')
-            WaterRoutine(self).start()
+            self.set(detail='浇水：Tab 切洒水桶 → 按住左键持续浇；再按一次停')
+            th = WaterRoutine(self)
+            self.routines['water'] = th
+            th.start()
             return
         # 砍树 / 捕捉：占位
         ready = dict((k, r) for k, _, r in ACTIONS)[act]
@@ -2130,8 +2217,8 @@ class Worker(threading.Thread):
             g = 0.0
         return rs, corner_white(img), g, hs
 
-    def is_reel(self, img):
-        """右下角是否真的出现"收线转轮"（正在搏鱼）。
+    def is_reel(self, img, allow_glow=False):
+        """右下角是否处于"收线中"（正在搏鱼）。
 
         2026-12-11 收紧：只比模板分不够——**沙滩走路时右下角的 Tab 图标也能到 0.69**
         （阈值 0.50），于是走路时莫名进收线、按住/点左键。现在要求两件事同时成立：
@@ -2152,12 +2239,13 @@ class Worker(threading.Thread):
             return False
         if white >= CORNER_WHITE:
             return True
-        # 2026-12-17 现场抓帧核对：**收线时右下角是"带黄色光晕的钩子"图标**
-        #   （收线：轮 0.63~0.74  白 0.043~0.053  金 0.037~0.206）
-        #   真正的空闲是**没有光晕**的（轮 0.34~0.40  白 0.043  金 0.001）。
-        # 12-13 把光晕当成空闲、删掉了兜底，结果每次收线 2 秒后被判"没信号"松手 → 全跑鱼。
-        # 12-13 的沙滩 Tab 图标：轮 0.55~0.61、白 0.094（比收线白得多）→ 用白占比上限挡住。
-        if gold >= REEL_GOLD and 0.03 <= white <= 0.07:
+        # 2026-12-22：把"待机时进入收线"和"已经收线后的续航"分开（allow_glow）。
+        # 12-17 抓到的"带黄色光晕的钩子"（轮 0.57~0.75、白 0.038~0.046、金 0.03~0.05）
+        # 不只出现在搏鱼中：淡水上鱼后 / 海鱼收尾 / 夜晚待机都有同样的金色光晕。
+        # 待机时拿它当进入条件会无故长按 15 秒（12-22 00:21:32 / 00:22:04 两段实测）。
+        # 待机只认真转轮（白>=0.13）；进入收线后（allow_glow=True）才允许光晕算"还在收线"，
+        # 这时靠每轮看鱼名卡片来判定结束（见 run() 里的 card_name_present）。
+        if allow_glow and gold >= REEL_GOLD and 0.03 <= white <= 0.07:
             return True
         return False
 
@@ -2300,7 +2388,8 @@ class Worker(threading.Thread):
                 hook = self.is_hook(img)
                 corner_sampled = True
             else:
-                reel = self.is_reel(img)
+                # 待机时只认"真转轮"；已经在收线中才允许金色光晕续航（见 is_reel）
+                reel = self.is_reel(img, allow_glow=self.reeling)
                 hook = self.is_hook(img)
                 corner_sampled = True
                 last_reel = reel
@@ -2319,6 +2408,33 @@ class Worker(threading.Thread):
             # 稀有鱼只闪零点几秒，**第一帧命中就直接点**，不再等第二帧确认；
             # 只有"收线轮图标"那条路仍需连续 2 帧（它会和沙滩 Tab 图标混）。
             reeling = reel_hits >= 2 or hook
+
+            # 2026-12-22：鱼名卡片出现得比"收线图标消失"早得多 ——
+            #   淡水/普通海鱼：咬钩点下后约 1 秒就出卡（旧流程按住不放 ~10s，等图标消失才找卡，早没了）；
+            #   海鱼收尾：红/白线结束后、图标还在金色光晕时出卡（旧流程同样硬等到光晕消失）。
+            # 所以只要还按着左键，就每轮看一次鱼名那一行；看到就立刻停手记上鱼。
+            if self.reeling and card_name_present(img):
+                _ratio = bl_ratio(base_bl, bl_crop(img)) if base_bl is not None else 0.0
+                shot = save_harvest(img)
+                release()
+                self.reeling = False
+                armed = False
+                clear_frames = 0
+                idle_frames = 0
+                last_reel = False
+                if dbg_log:
+                    dbg_log.close()
+                    dbg_log = None
+                caught_total += 1
+                read_harvest_async(img, shot, self.hud)
+                log_event('钓鱼', '上鱼！累计 %d 条（收线途中看到鱼名卡，变化 %.1f%%，卡片 %s）'
+                          % (caught_total, _ratio * 100, shot))
+                self.hud.set(status=f'上鱼！累计 {caught_total} 条',
+                             detail='正在识别获得物品…')
+                base_bl = None
+                last_red = None
+                time.sleep(0.05)
+                continue
 
             if not reeling:
                 if not self.reeling:
@@ -2446,9 +2562,9 @@ class Worker(threading.Thread):
         if dbg_log:
             dbg_log.close()
         self.reeling = False
-        if not self.stop_evt.is_set():
-            # 不是 stop() 叫停的（例如 F12 急停）：把 HUD 状态同步为"已停止"，
-            # 否则按钮一直亮着而线程已退出。
+        if not self.stop_evt.is_set() and self.hud.worker is self:
+            # 不是 stop() 叫停的（例如 F12 急停），而且是当前 Worker：把 HUD 状态同步为"已停止"，
+            # 否则按钮一直亮着而线程已退出。已经重启了新 Worker 的话旧线程不许覆盖。
             self.hud.running = False
             self.hud.on['fishing'] = False
             self.hud.set(status='已停止', detail='已停止（急停）')
@@ -3680,10 +3796,9 @@ def main():
         say('警告：非管理员，键鼠会被游戏丢弃')
     hud = Hud()
     clear_stuck_input()     # 先清掉上次异常退出留下的卡键状态
-    hud.on['pickup'] = True
+    hud.on['pickup'] = False          # 2026-12-22 起默认关闭；需要时按 F5 / 点「拾取」再开
     hud.on['feed'] = True
-    hud.set(detail='拾取/进食已开；点「键位」可改快捷键')
-    pickup_on(hud)
+    hud.set(detail='进食已开；拾取默认关，需要时按 F5 或点「拾取」开启')
 
     Hotkeys(hud).start()
     FeedMonitor(hud).start()
