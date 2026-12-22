@@ -3448,6 +3448,54 @@ def _blob_sha(data):
     return h.hexdigest()
 
 
+def _program_sync_dirs():
+    """本次「更新」应该写哪些程序目录：永远是当前运行目录 HERE；
+    再兼容旧布局里实际存在的 root/00_program、root/03_portable/program。
+    2026-12-22：旧代码只遍历后两个目录，但发布包实际是 PetitPlanetHelper/program，
+    两个都不存在 → 下载的文件一个都没写进去。"""
+    root = os.path.dirname(HERE)
+    # 旧仓库布局：<repo>/03_portable/program → 真正的根要再往上一层
+    base = root
+    if os.path.basename(root).lower() == '03_portable':
+        base = os.path.dirname(root)
+    out = [HERE]
+    here_n = os.path.normcase(os.path.abspath(HERE))
+    for d in ('00_program', os.path.join('03_portable', 'program')):
+        p = os.path.join(base, d)
+        try:
+            if os.path.isdir(p) and os.path.normcase(os.path.abspath(p)) != here_n:
+                out.append(p)
+        except Exception:
+            pass
+    return out
+
+
+def _cleanup_obsolete_py(target_dir, remote_rels, backup_dir):
+    """把程序目录里已不在远端的旧 .py 移到隔离目录（不动配置/日志/模型）。
+    返回搬走的文件名列表。"""
+    moved = []
+    try:
+        names = os.listdir(target_dir)
+    except Exception:
+        return moved
+    for name in names:
+        if not name.lower().endswith('.py') or name in remote_rels:
+            continue
+        src = os.path.join(target_dir, name)
+        if not os.path.isfile(src):
+            continue
+        try:
+            os.makedirs(backup_dir, exist_ok=True)
+            dst = os.path.join(backup_dir, name)
+            if os.path.exists(dst):
+                dst = os.path.join(backup_dir, time.strftime('%H%M%S_') + name)
+            os.replace(src, dst)
+            moved.append(name)
+        except Exception:
+            pass
+    return moved
+
+
 def update_worker(hud):
     """后台线程：比对 SHA → 只下载变化的文件 → 重启。"""
     import shutil
@@ -3473,6 +3521,10 @@ def update_worker(hud):
         return
 
     root = os.path.dirname(HERE)
+    # 2026-12-22：发布包布局是 PetitPlanetHelper\program（HERE 就是程序目录）。
+    # 旧 updater 写 root\00_program / root\03_portable\program —— 发布包里两个都不存在：
+    # 文件下载了却一个没写，version.txt 却更新成新 SHA 并重启，于是「更新完还是老代码」。
+    targets = _program_sync_dirs()
     todo = []
     for n in nodes:
         p = n.get('path', '')
@@ -3486,40 +3538,72 @@ def update_worker(hud):
             with open(local, 'rb') as f:
                 if _blob_sha(f.read()) == n['sha']:
                     continue
-        todo.append((p, rel, n.get('size', 0)))
+        todo.append((p, rel, n.get('size', 0), n['sha']))
 
     if not todo:
         open(ver_file, 'w', encoding='utf-8').write(sha)
         UPD.update({'running': False, 'state': 'latest', 'msg': '已经是最新版本（%s）' % sha[:8]})
         return
 
-    total = max(1, sum(sz for _, _, sz in todo))
+    total = max(1, sum(sz for _, _, sz, _ in todo))
     UPD.update({'total': total, 'done': 0, 'state': 'download',
                 'msg': '下载 %d 个文件…' % len(todo)})
     t0 = time.time()
     got = 0
-    for p, rel, sz in todo:
+    failed = []
+    for p, rel, sz, want_sha in todo:
         try:
             url = 'https://raw.githubusercontent.com/JSMPASS/xinbugudi/main/' + p
             req = urllib.request.Request(url, headers={'User-Agent': 'pph-updater'})
             with urllib.request.urlopen(req, timeout=30) as r:
                 data = r.read()
-        except Exception:
+            if _blob_sha(data) != want_sha:
+                raise ValueError('SHA 不一致')
+        except Exception as e:
+            failed.append('%s（%s）' % (rel, e))
             continue
-        for d in ('00_program', os.path.join('03_portable', 'program')):
-            dst_dir = os.path.join(root, d, os.path.dirname(rel))
-            if not os.path.isdir(dst_dir):
-                continue
-            with open(os.path.join(dst_dir, os.path.basename(rel)), 'wb') as f:
-                f.write(data)
+        wrote = False
+        for td in targets:
+            dst = os.path.join(td, rel.replace('/', os.sep))
+            try:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with open(dst, 'wb') as f:
+                    f.write(data)
+                wrote = True
+            except Exception as e:
+                failed.append('%s 写 %s 失败：%s' % (rel, td, e))
+        if not wrote:
+            continue
         got += 1
         UPD['done'] = UPD.get('done', 0) + len(data)
         el = max(0.001, time.time() - t0)
         UPD['speed'] = UPD['done'] / el
         UPD['msg'] = '已更新 %d/%d：%s' % (got, len(todo), rel)
-    open(ver_file, 'w', encoding='utf-8').write(sha)
-    UPD.update({'done': total, 'running': False, 'state': 'done',
-                'msg': '更新完成（%d 个文件），3 秒后自动重启' % got})
+
+    if failed or got != len(todo):
+        # 2026-12-22：没全写完就绝不能写新版本号/重启，否则就是「版本号新了、内容还是旧的」
+        UPD.update({'running': False, 'state': 'error',
+                    'msg': '更新失败：%d/%d 个文件未写入，版本号未改；请重试（%s）'
+                           % (got, len(todo), '；'.join(failed[:2]))})
+        return
+
+    # 成功后才清理旧 .py（不再存在于远端的），搬到 root\_更新淘汰_<stamp>\
+    remote_rels = {n.get('path', '')[len('00_program/'):] for n in nodes
+                   if n.get('type') == 'blob' and n.get('path', '').startswith('00_program/')}
+    stamp = time.strftime('%Y%m%d_%H%M%S')
+    removed = []
+    for td in targets:
+        removed += _cleanup_obsolete_py(td, remote_rels,
+                                        os.path.join(root, '_更新淘汰_%s' % stamp))
+    for td in targets:
+        try:
+            open(os.path.join(td, 'version.txt'), 'w', encoding='utf-8').write(sha)
+        except Exception:
+            pass
+    msg = '更新完成（%d 个文件），3 秒后自动重启' % got
+    if removed:
+        msg += '；清理旧 py：%s（移到 _更新淘汰_%s）' % (','.join(removed[:5]), stamp)
+    UPD.update({'done': total, 'running': False, 'state': 'done', 'msg': msg})
     time.sleep(3)
     # 重启：用当前解释器拉起脚本；失败再退回 pythonw.exe
     script = os.path.join(HERE, 'fishing_hud.py')
