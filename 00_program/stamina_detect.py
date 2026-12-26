@@ -5,14 +5,17 @@
   体力槽整块  x 2005..2260  y 1085..1245（数字 + 弧形槽 + Z 键徽标）
   数字         x 2018..2082  y 1120..1172
   弧形槽       x 2088..2138  y 1096..1206
-  体力 0（ref_stamina0）：弧形槽米白像素占比 0.000，"0" 字形得分 0.976
-  体力 22（a0010）      ：弧形槽米白像素占比 0.374，"0" 字形得分 0.208
 
-判据 = 两个条件同时成立：
-  1) 弧形槽基本是空的（米白占比 < ARC_EMPTY）——满体力时 0.37，0 时 0.00，区分明显
-  2) "0" 字形模板分数 >= TH
-只认字号不认槽的话，"10/20/30" 里的那个 0 会被当成体力为 0，误吃食物；
-只认槽不认字的话，槽位被挡/切屏时背景也会"像是空的"。两个一起用才稳。
+2026-12-26 更新（截图反馈"自动进食失灵"：体力 0 但进食.log 无记录）：
+  旧判据在深蓝背景/旧料理图标下调的，换到亮色地面后两条同时失效：
+    - 字形模板把深蓝背景一起裁进去 → matchTemplate .976 掉到 .482；
+    - 弧槽"米白"没滤色相，亮绿背景被当成米白 → 占比 0→.133，> .03 判成"槽满"。
+  现在：
+    1) 字形只看橙色掩码：取最大块 → 归一化 32x40 二值 → 与模板橙色形状 IoU >= TH；
+       再要求中心孔（0 的孔在正中；6/9 偏上/下，8 两个孔；1~5 形状 IoU 低）→ 区分 0 与其它数字。
+    2) 弧槽只数奶油色（H<=30），亮绿/蓝背景不计；ARC_EMPTY=0.06。
+  实测：新截图 IoU .641 + 中心孔 + 弧槽 .017 → 0；旧 ref0 .854 → 0；
+        a0010（体力 22）无橙字/弧槽 .285 → 非 0；a0156~a0166（体力 1~5 橙字）IoU .28~.44 → 非 0。
 
 抓屏：调用方只抓 BOX 这一块（grab_rect，约 2ms），不要再抓全屏。
 """
@@ -34,8 +37,9 @@ BOX = screen.box((2005, 1085, 2260, 1245))
 NUM_ABS = (2010, 1115, 2100, 1185)
 ARC_ABS = (2088, 1096, 2138, 1206)
 
-TH = 0.70             # "0" 字形模板
-ARC_EMPTY = 0.03      # 弧形槽里米白像素占比低于此 = 槽空了
+TH = 0.55             # "0" 橙色形状 IoU（旧模板含背景，不能再用整图 matchTemplate）
+ARC_EMPTY = 0.06      # 弧形槽里奶油色(H<=30)占比低于此 = 槽空了
+HOLE_MIN_AREA = 150   # 归一化 32x40 后中心孔面积下限（0 实测 294~459；6/9 约 120~142）
 
 
 def _rel(rect):
@@ -72,27 +76,93 @@ def _slice(img, rel):
 
 
 def arc_fill(crop):
-    """弧形槽里的米白像素占比（0=空，~0.37=满）。"""
+    """弧形槽里的奶油色像素占比（0=空，~0.3=满）。
+    2026-12-26：只数奶油色（H<=30）；亮绿/亮蓝背景（实测新截图 H≈36 / 旧图 H≈120）不算，
+    否则亮色地面会把空槽误判成"槽满"。"""
     roi = _slice(crop, ARC)
     if roi is None:
         return None
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    s, v = cv2.split(hsv)[1], cv2.split(hsv)[2]
-    return float(((v > 150) & (s < 110)).mean())
+    h, s, v = cv2.split(hsv)
+    return float(((v > 150) & (s < 110) & (h <= 30)).mean())
+
+
+def _largest_orange(mask):
+    """数字区里最大的橙色连通块（弧槽的橙色小碎块不在 NUM 区，忽略）。"""
+    n, lab, stats, _ = cv2.connectedComponentsWithStats((mask > 0).astype(np.uint8), 8)
+    if n <= 1:
+        return None
+    k = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    if int(stats[k, cv2.CC_STAT_AREA]) < 100:
+        return None
+    return ((lab == k) * 255).astype(np.uint8)
+
+
+def _norm_digit(mask, size=(32, 40)):
+    """裁橙色块外接框并归一化成固定大小二值图（背景不参与比较）。"""
+    m = (mask > 0).astype(np.uint8)
+    ys, xs = np.where(m > 0)
+    if len(xs) == 0:
+        return None
+    c = m[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    return cv2.resize(c, size, interpolation=cv2.INTER_NEAREST)
+
+
+def _center_hole(n):
+    """归一化后的数字是否有"中心孔"：0 的孔在正中，6/9 偏上/下，8 有两个孔。"""
+    if n is None:
+        return False
+    cnts, hier = cv2.findContours((n > 0).astype(np.uint8), cv2.RETR_CCOMP,
+                                  cv2.CHAIN_APPROX_SIMPLE)
+    if hier is None:
+        return False
+    h, w = n.shape
+    for i, c in enumerate(cnts):
+        if hier[0][i][3] == -1:      # 外轮廓
+            continue
+        if cv2.contourArea(c) < HOLE_MIN_AREA:
+            continue
+        m = cv2.moments(c)
+        if m['m00'] == 0:
+            continue
+        cx = (m['m10'] / m['m00']) / w
+        cy = (m['m01'] / m['m00']) / h
+        if 0.35 <= cx <= 0.65 and 0.42 <= cy <= 0.58:
+            return True
+    return False
+
+
+_TPL_SHAPE = None
+
+
+def _tpl_shape(tpl):
+    global _TPL_SHAPE
+    if _TPL_SHAPE is None:
+        _TPL_SHAPE = _norm_digit(orange_mask(tpl))
+    return _TPL_SHAPE
 
 
 def is_zero(crop, th=TH):
-    """crop = BOX 区域的截图（不是整屏）。返回 (是否为零, 得分)。"""
+    """crop = BOX 区域的截图（不是整屏）。返回 (是否为零, 形状IoU)。"""
     tpl = _load_tpl()
     if tpl is None or crop is None:
         return None, 0.0
     num = _slice(crop, NUM)
-    if num is None or num.shape[0] < tpl.shape[0] or num.shape[1] < tpl.shape[1]:
+    if num is None:
         return None, 0.0
-    score = float(cv2.matchTemplate(num, tpl, cv2.TM_CCOEFF_NORMED).max())
+    comp = _largest_orange(orange_mask(num))
+    if comp is None:
+        return False, 0.0
+    n = _norm_digit(comp)
+    t = _tpl_shape(tpl)
+    if n is None or t is None:
+        return False, 0.0
+    inter = float(((n > 0) & (t > 0)).sum())
+    union = float(((n > 0) | (t > 0)).sum())
+    iou = inter / union if union else 0.0
     fill = arc_fill(crop)
-    zero = score >= th and fill is not None and fill < ARC_EMPTY
-    return zero, score
+    zero = (iou >= th and _center_hole(n) and fill is not None and fill < ARC_EMPTY)
+    return zero, iou
 
 
 def has_orange_digit(crop):
