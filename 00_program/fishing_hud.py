@@ -2107,6 +2107,41 @@ def corner_white(img):
     return float((g > 200).mean())
 
 
+# 2026-12-26 晚（20:44 视频）：夜钓/暗色水面，右下角咬钩只亮「暗黄环」：
+#   corner_gold 仅 0.001、tpl_bite_hook 0.39~0.52（<0.53）→ 旧 is_hook / 弱闪全认不到。
+# 但浮标上方的黄色「鱼钩圆标」仍是亮黄：2560 下固定约 92x100、面积 ~6000 px。
+# 待机每轮抓这块中央水面（约 10ms）找黄标；命中即当咬钩提示。
+BADGE_ROI = screen.box((700, 230, 1750, 860))
+BADGE_AREA = (4800, 7200)       # 2560x1440 实测；按 screen.S² 缩放
+BADGE_W = (85, 100)
+BADGE_H = (93, 108)
+_BADGE_DS = 0.5                 # ROI 缩一半再找色块（约 3.8ms）；阈值一起缩
+
+
+def badge_present(roi):
+    """roi = grab_rect(*BADGE_ROI) 的中央水面区（或从整屏按 BADGE_ROI 裁出）。
+    黄色圆标尺寸固定（2560 基准 92x100 / 面积约 6000）；旧 4 段录像扫描 0 误报。"""
+    if roi is None or getattr(roi, 'size', 0) == 0:
+        return False
+    s = screen.S * _BADGE_DS
+    small = (cv2.resize(roi, (0, 0), fx=_BADGE_DS, fy=_BADGE_DS,
+                        interpolation=cv2.INTER_AREA)
+             if _BADGE_DS != 1.0 else roi)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    h, sat, val = cv2.split(hsv)
+    m = ((h > 15) & (h < 38) & (sat > 110) & (val > 160)).astype(np.uint8)
+    n, _lab, stats, _cent = cv2.connectedComponentsWithStats(m, 8)
+    for i in range(1, n):
+        a = int(stats[i, cv2.CC_STAT_AREA])
+        w = int(stats[i, cv2.CC_STAT_WIDTH])
+        hh = int(stats[i, cv2.CC_STAT_HEIGHT])
+        if (BADGE_AREA[0] * s * s <= a <= BADGE_AREA[1] * s * s
+                and BADGE_W[0] * s <= w <= BADGE_W[1] * s
+                and BADGE_H[0] * s <= hh <= BADGE_H[1] * s):
+            return True
+    return False
+
+
 
 
 class Worker(threading.Thread):
@@ -2396,6 +2431,19 @@ class Worker(threading.Thread):
                 time.sleep(0.08)
                 continue
 
+            # 2026-12-26：夜钓暗色水面右下角只亮暗黄环（corner_gold 0.001）；浮标上方黄标仍亮。
+            # 待机时每轮检测黄标；本轮有整屏帧就直接裁，没有就单独抓 BADGE_ROI（约 10ms）。
+            badge = False
+            if not self.reeling and not ui_paused:
+                try:
+                    if ui_frame is not None:
+                        bx1, by1, bx2, by2 = BADGE_ROI
+                        badge = badge_present(img[by1:by2, bx1:bx2])
+                    else:
+                        badge = badge_present(core.grab_rect(*BADGE_ROI))
+                except Exception:
+                    badge = False
+
             # 一帧同时算出两种状态，避免重复匹配。
             # 2026-12-12：收线中每 2 帧看一次（12.9ms -> 平均 6.5ms）——退出判定要连续
             # 12 帧没信号才成立，采样间隔翻倍只是让"结束"最多晚 0.1 秒。
@@ -2415,6 +2463,8 @@ class Worker(threading.Thread):
                 hook = self.is_hook(img)
                 corner_sampled = True
                 last_reel = reel
+            if badge:
+                hook = True
             # 收线轮或咬钩提示，连续 2 帧才算真的进入这一竿（防单帧误判）
             # 一次上钩结束后，必须连续 6 帧完全没有徽标才允许再开一轮，
             # 否则徽标残留的那几帧会被当成"新咬钩"重复点击 ——
@@ -2510,7 +2560,7 @@ class Worker(threading.Thread):
                 else:
                     self.hud.set(status='待命中（不点击）',
                                  detail='等你抛竿；右下角出现收线轮才开始')
-                time.sleep(0.015 if time.time() < hot_until else 0.06)
+                time.sleep(0.015 if time.time() < hot_until else 0.04)
                 continue
 
             # ---- 进入收线状态 ----
@@ -2519,7 +2569,10 @@ class Worker(threading.Thread):
                 self.reeling = True
                 _rs, _w, _g, _hs = self.reel_data(img)
                 _weak = bool(hook and getattr(self, '_hook_weak', False))
-                _kind = ('咬钩提示·弱闪' if _weak else '咬钩提示') if hook else '收线轮'
+                if hook:
+                    _kind = '咬钩提示·黄标' if badge else ('咬钩提示·弱闪' if _weak else '咬钩提示')
+                else:
+                    _kind = '收线轮'
                 log_event('钓鱼', '进入收线（%s）reel=%.2f 白=%.3f 黄=%.3f hook=%.2f'
                           % (_kind, _rs, _w, _g, _hs))
                 self.hud.set(status='收线中', detail='白/黄=长按，红=高频点按')
@@ -2527,8 +2580,8 @@ class Worker(threading.Thread):
                 if hook:
                     # 咬钩提示：必须先点一下左键才开始收线，点完再按住
                     self.click()
-                    if _weak:
-                        # 2026-12-26：弱闪只有几十毫秒，不能等 0.08s 再点第二下
+                    if _weak or badge:
+                        # 2026-12-26：弱闪只有几十毫秒 / 黄标提示窗口短，不能等 0.08s 再点第二下
                         self.click()
                     else:
                         time.sleep(0.08)
