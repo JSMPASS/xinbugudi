@@ -164,6 +164,12 @@ REEL_GOLD_MAX = 0.07     # 兜底还要求金色**不高于**这个值：空闲�
 REEL_TH = 0.55
 HOOK_TPL = 0.50      # 咬钩的模板分下限（沙滩 0.42 / 真咬钩 0.59~0.67 之间）
 BITE_GOLD = 0.15      # 右下角金色占比 >= 这个值 = 咬钩提示（实测 0.004 vs 0.47）
+# 2026-12-26：高稀有"鱼王/鳇鱼"的咬钩只闪 ~0.08s，金圈来不及铺满：
+#   金色只到 0.014~0.043（正常 0.25~0.31），鱼钩模板分 0.53~0.58（正常 0.59~0.68）。
+#   弱闪也算咬钩，且必须立刻按（见 is_hook / run 里的 hot 轮询）。
+BITE_GOLD_WEAK = 0.008
+BITE_GOLD_WEAK_MAX = 0.08
+HOOK_TPL_WEAK = 0.53
 
 CONFIG = {
     'target_exe': 'PetitPlanet.exe',
@@ -2111,6 +2117,8 @@ class Worker(threading.Thread):
         self.stop_evt = threading.Event()
         self.det = BiteDetector(conf=CONFIG['conf'])
         self.reeling = False          # 收线时让自动拾取让路
+        self._hook_gold = 0.0         # is_hook 最近一次看到的金色占比
+        self._hook_weak = False       # 最近一次 is_hook 是否走"弱闪"分支
 
     def hold(self, down, tag='收线'):
         core._mouse(0, 0, (core.MOUSEEVENTF_LEFTDOWN if down else core.MOUSEEVENTF_LEFTUP), tag if down else '')
@@ -2261,8 +2269,20 @@ class Worker(threading.Thread):
         """
         if img is None:
             return False
-        if corner_gold(img) < BITE_GOLD:
-            return False
+        gold = corner_gold(img)
+        self._hook_gold = gold
+        self._hook_weak = False
+        if gold < BITE_GOLD:
+            # 2026-12-26：弱闪咬钩（高稀有鱼）。金色 0.008~0.08 + 鱼钩模板 >=0.53。
+            # 旧过渡帧 gold 0.09~0.14 / hook 0.53~0.57 仍不算（保持旧判据）。
+            if TPL_HOOK is None:
+                return False
+            if gold < BITE_GOLD_WEAK or gold > BITE_GOLD_WEAK_MAX:
+                return False
+            if corner_score(img, TPL_HOOK) < HOOK_TPL_WEAK:
+                return False
+            self._hook_weak = True
+            return True
         if TPL_HOOK is None:
             return True
         return corner_score(img, TPL_HOOK) >= HOOK_TPL
@@ -2297,6 +2317,7 @@ class Worker(threading.Thread):
         corner_sampled = True
         ui_paused = False
         ui_reason = ''
+        hot_until = 0.0               # 看到金色开始变亮后的快速轮询截止时间
 
         def release():
             nonlocal holding
@@ -2336,7 +2357,8 @@ class Worker(threading.Thread):
             else:
                 idle_i += 1
                 # 暂停中每帧都整屏复查：界面一消失就能立刻恢复（不用等 4 帧≈0.6s）
-                if idle_i % 4 == 1 or ui_paused:
+                # 热轮询（金色开始变亮）期间只抓角部，避免整屏 47ms 拖慢弱闪采样
+                if (idle_i % 4 == 1 and time.time() >= hot_until) or ui_paused:
                     img = grab()
                     ui_frame = img
                 else:
@@ -2438,6 +2460,13 @@ class Worker(threading.Thread):
 
             if not reeling:
                 if not self.reeling:
+                    # 2026-12-26：金色刚开始变亮（哪怕还没到咬钩阈值）就进入 0.8s 快速轮询，
+                    # 否则高稀有鱼 ~0.08s 的弱闪可能整个落在两次采样之间。
+                    try:
+                        if getattr(self, '_hook_gold', 0.0) >= 0.003:
+                            hot_until = time.time() + 0.8
+                    except Exception:
+                        pass
                     # 诊断：每 5 秒记一次"看到了什么分"，用来判断为什么没进收线
                     now3 = time.time()
                     if now3 - diag_last > 5.0:
@@ -2481,7 +2510,7 @@ class Worker(threading.Thread):
                 else:
                     self.hud.set(status='待命中（不点击）',
                                  detail='等你抛竿；右下角出现收线轮才开始')
-                time.sleep(0.06)
+                time.sleep(0.015 if time.time() < hot_until else 0.06)
                 continue
 
             # ---- 进入收线状态 ----
@@ -2489,15 +2518,21 @@ class Worker(threading.Thread):
             if not self.reeling:
                 self.reeling = True
                 _rs, _w, _g, _hs = self.reel_data(img)
+                _weak = bool(hook and getattr(self, '_hook_weak', False))
+                _kind = ('咬钩提示·弱闪' if _weak else '咬钩提示') if hook else '收线轮'
                 log_event('钓鱼', '进入收线（%s）reel=%.2f 白=%.3f 黄=%.3f hook=%.2f'
-                          % ('咬钩提示' if hook else '收线轮', _rs, _w, _g, _hs))
+                          % (_kind, _rs, _w, _g, _hs))
                 self.hud.set(status='收线中', detail='白/黄=长按，红=高频点按')
                 base_bl = bl_crop(grab())     # 必须是整屏：这一帧可能只是角部画布
                 if hook:
                     # 咬钩提示：必须先点一下左键才开始收线，点完再按住
                     self.click()
-                    time.sleep(0.08)
-                    self.click()
+                    if _weak:
+                        # 2026-12-26：弱闪只有几十毫秒，不能等 0.08s 再点第二下
+                        self.click()
+                    else:
+                        time.sleep(0.08)
+                        self.click()
                 else:
                     self.click()             # 起竿单击
                 self.hold(True)              # 立刻按住
