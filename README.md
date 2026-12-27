@@ -93,7 +93,7 @@ docs/           usage docs (Chinese)
 - 识别不准时先看 `00_program/_运行记录/`：`收获.log` 记每次认卡结果、`收获\try_*.png` 存失败的画面、
   `hud_crash.log` 记崩溃与子线程异常。
 
-See `docs/usage.md` and `00_program/说明.md` for more.
+See `docs/usage.md` and `00_program/README.md` (原文说明) for more.
 
 ## Changelog
 
