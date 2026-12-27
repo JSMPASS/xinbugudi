@@ -111,6 +111,7 @@ PICKUP = {'th': None, 'worker': None}
 import screen
 import rarity_util as rar
 import rarity_table as rtab
+from fish_names import FISH_NAMES
 
 TPL_DIR = screen.find_dir(HERE, '模板', 'templates')
 
@@ -380,7 +381,7 @@ TPL_HOOK_BADGE = load_tpl('tpl_hook_badge.png')  # 浮标上方鱼钩金圆标�
 CARD_TEXT_BOX = (0, 136, 490, 236)
 # OCR 固定误读修正：识别器把「鲳」读成「鱼」。历史 收货日志里 银鲳 出现 5 次、银鱼 0 次，
 # 所以这条映射是安全的；以后发现别的固定误读往这里加。
-OCR_FIX = {"银鱼": "银鲳"}
+OCR_FIX = {"银鱼": "银鲳", "彩石劈皱": "彩石鳑鲏"}
 CARD_TRIES = 3                          # 最多认 3 次（含触发瞬间那次）
 CARD_GAP = 0.2                          # （保留常量，实际间隔由下面的 0.1 秒轮询控制）
 # 收线途中判断"鱼是不是已经上来了"看整条名字带（BL x0..320、y150..215）。
@@ -389,29 +390,49 @@ CARD_GAP = 0.2                          # （保留常量，实际间隔由下�
 CARD_NAME_BOX = screen.box((20, 795, 340, 860))
 
 
+def _name_glyph_stats(region):
+    """名字带里"像字"的紧凑白块：6<=w<=36, 16<=h<=36, 45<=area<=700 → (块数, 总面积)。"""
+    if region is None or region.size == 0:
+        return 0, 0
+    hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
+    v, sat = hsv[:, :, 2], hsv[:, :, 1]
+    mask = ((v > 185) & (sat < 95)).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    n, _lab, stats, _cent = cv2.connectedComponentsWithStats(mask, 8)
+    cnt = 0
+    area = 0
+    for i in range(1, n):
+        w = int(stats[i, cv2.CC_STAT_WIDTH])
+        h = int(stats[i, cv2.CC_STAT_HEIGHT])
+        a = int(stats[i, cv2.CC_STAT_AREA])
+        if 6 <= w <= 36 and 16 <= h <= 36 and 45 <= a <= 700:
+            cnt += 1
+            area += a
+    return cnt, area
+
+
 def card_name_present(img):
-    """收线途中左侧是否已经出现鱼名卡片（真上鱼）。
+    """收线途中左侧是否已经出现名字卡片。
     只认"字大小"的紧凑白块：6<=w<=36, 16<=h<=36, 45<=area<=700，≥2 块且合计面积≥450。
     （2026-12-27 实测：真 2 字卡 660~974；红帽角色白衣假块 285、雪地/椅子 0~248 → 拒掉）"""
     try:
         x1, y1, x2, y2 = CARD_NAME_BOX
-        region = img[y1:y2, x1:x2]
-        if region is None or region.size == 0:
+        cnt, area = _name_glyph_stats(img[y1:y2, x1:x2])
+        return cnt >= 2 and area >= 450
+    except Exception:
+        return False
+
+
+def card_in_bl(bl):
+    """从 grab_rect(*BL) 的 490x405 裁图判断是否有名字卡片（CardWatcher 用）。"""
+    try:
+        x1 = CARD_NAME_BOX[0] - BL[0]
+        y1 = CARD_NAME_BOX[1] - BL[1]
+        x2 = CARD_NAME_BOX[2] - BL[0]
+        y2 = CARD_NAME_BOX[3] - BL[1]
+        if bl is None or bl.shape[0] < y2 or bl.shape[1] < x2 or x1 < 0 or y1 < 0:
             return False
-        hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
-        v, sat = hsv[:, :, 2], hsv[:, :, 1]
-        mask = ((v > 185) & (sat < 95)).astype(np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
-        n, _lab, stats, _cent = cv2.connectedComponentsWithStats(mask, 8)
-        cnt = 0
-        area = 0
-        for i in range(1, n):
-            w = int(stats[i, cv2.CC_STAT_WIDTH])
-            h = int(stats[i, cv2.CC_STAT_HEIGHT])
-            a = int(stats[i, cv2.CC_STAT_AREA])
-            if 6 <= w <= 36 and 16 <= h <= 36 and 45 <= a <= 700:
-                cnt += 1
-                area += a
+        cnt, area = _name_glyph_stats(bl[y1:y2, x1:x2])
         return cnt >= 2 and area >= 450
     except Exception:
         return False
@@ -826,6 +847,7 @@ class Hotkeys(threading.Thread):
         self.stop_evt = threading.Event()
         self.prev = {}
         self._was_waiting = False
+        self._last_toggle = {}     # 2026-12-27：同动作 0.5s 防抖（同秒 4 次 → 1 次）
 
     def run(self):
         while not self.stop_evt.is_set():
@@ -867,6 +889,10 @@ class Hotkeys(threading.Thread):
                     break
                 for act, kv in keys.items():
                     if kv == vk:
+                        _now = time.time()
+                        if _now - self._last_toggle.get(act, 0.0) < 0.5:
+                            break
+                        self._last_toggle[act] = _now
                         # 记一条：以后"按了没反应"能立刻分出是键没收到，还是动作自己失败了
                         log_event('系统', '热键 %s → %s' % (key_name(vk), ACTION_LABEL.get(act, act)))
                         self.hud.toggle_action(act)
@@ -1954,6 +1980,7 @@ class Hud:
         if act == 'catch':
             self.on[act] = not self.on[act]
             self.set(detail=f'自动捕捉：{"开（标记出现即点击）" if self.on[act] else "关"}')
+            log_event('系统', '捕捉/赶海：%s' % ('开' if self.on[act] else '关'))
             return
         if act in ('chop', 'mine'):
             label = '砍树' if act == 'chop' else '挖矿'
@@ -2797,6 +2824,7 @@ def save_harvest(img):
 
 _OCR_LOGGED = False
 _HARVEST_LOCK = threading.Lock()   # 同一时刻只认一张卡，防止线程堆积抢 CPU
+_HARVEST_EVENT_TS = [0.0]          # 最近一次触发路径在读卡（CardWatcher 据此让路/去重）
 CARD_WAIT = 10.0                     # 等卡片的最长时间：捕捉要等动作演完才弹卡，5 秒会漏
 
 
@@ -2856,6 +2884,7 @@ def clamp_to_game(x1, y1, x2, y2):
 
 def read_harvest_async(img, shot, hud):
     """OCR 读左侧卡片的物品名/数量。OCR 要 1–3 秒，放线程里做，不卡主循环。"""
+    _HARVEST_EVENT_TS[0] = time.time()
     def work():
         low_priority()
         global _OCR_LOGGED
@@ -2885,7 +2914,8 @@ def read_harvest_async(img, shot, hud):
                 if snap is not None and snap.size:
                     t, sc = read_card_text(snap)
                     if t:
-                        tally_add(rtab.tier_of(t), rtab.canonical(t), src_of(shot))
+                        tally_add(rtab.tier_of(t), rtab.canonical(t),
+                                  classify_item_source(t, shot))
                         log_event('收获', '%s ［%s］（顺手认出，卡片 %s）'
                                   % (rtab.canonical(t), rtab.label(rtab.tier_of(t)), shot))
                         return
@@ -2956,7 +2986,7 @@ def read_harvest_async(img, shot, hud):
             tier = rtab.tier_of(text)      # 按名字查品质表，不依赖卡片颜色
             # 原来这里还会再跑一次 ocr_lines(best_img, BL)，结果根本没用到，
             # 等于每次拾取/上鱼都做两遍 OCR（一遍就 1.2 秒）—— 已删。
-            tally_add(tier, text, src_of(shot))
+            tally_add(tier, text, classify_item_source(text, shot))
             log_event('收获', '%s ［%s］（置信度 %.2f，第 %d 次认出，卡片 %s）'
                       % (text, rtab.label(tier), score, tries, shot))
             hud.detail = '获得：%s（%s）' % (text, rtab.label(tier))
@@ -2978,6 +3008,85 @@ def read_harvest_async(img, shot, hud):
             hud.detail = '获得物品（未识别），见卡片 %s' % shot
 
     threading.Thread(target=work, daemon=True).start()
+
+
+class CardWatcher(threading.Thread):
+    """通用左侧卡片监听（2026-12-27）：手动 拾取/赶海（对应自动开关没开）也能入账。
+
+    只处理"最近 2 秒没有任何触发路径在读卡"的卡片；触发路径（钓鱼/捕捉/拾取）照旧
+    由 read_harvest_async 负责。鱼名卡不在这里记（留给 Worker / watch_catch），
+    非鱼卡片按 classify_item_source 入 捕捉/赶海 或 拾取。
+    """
+
+    def __init__(self, hud):
+        super().__init__(daemon=True)
+        self.name = 'CardWatcher'
+        self.hud = hud
+        self.stop_evt = threading.Event()
+        self._handled = True      # 启动时先不抢第一张（等卡片自然清空）
+        self._absent = 0
+
+    def run(self):
+        low_priority()
+        while not self.stop_evt.is_set():
+            if stop_requested():
+                time.sleep(0.5); continue
+            try:
+                if foreground_state() != 'game' or user_busy():
+                    time.sleep(0.25); continue
+            except Exception:
+                time.sleep(0.4); continue
+            try:
+                bl = core.grab_rect(*BL)
+            except Exception:
+                time.sleep(0.35); continue
+            now = time.time()
+            if not card_in_bl(bl):
+                self._absent += 1
+                if self._absent >= 3:
+                    self._handled = False
+                time.sleep(0.25); continue
+            self._absent = 0
+            if self._handled:
+                time.sleep(0.22); continue
+            if now - _HARVEST_EVENT_TS[0] < 2.0:
+                # 触发路径正在/刚刚认过这张卡 → 不重复，等卡片清空后再监听下一张
+                self._handled = True
+                time.sleep(0.22); continue
+            time.sleep(0.22)          # 等卡片滑入稳定
+            try:
+                bl = core.grab_rect(*BL)
+            except Exception:
+                time.sleep(0.3); continue
+            if time.time() - _HARVEST_EVENT_TS[0] < 2.0:
+                self._handled = True; continue
+            if not card_in_bl(bl):
+                continue
+            if not _HARVEST_LOCK.acquire(timeout=0.05):
+                time.sleep(0.2); continue
+            try:
+                if time.time() - _HARVEST_EVENT_TS[0] < 2.0:
+                    self._handled = True; continue
+                t, sc = read_card_text(bl)
+            finally:
+                _HARVEST_LOCK.release()
+            self._handled = True      # 每张卡最多尝试一次；消失 3 帧后复位
+            if not t:
+                time.sleep(0.25); continue
+            name = rtab.canonical(t)
+            src = classify_item_source(t, 'watch')
+            if src == 'fish':
+                # 鱼卡由钓鱼路径记账；这里只做兜底，不重复
+                continue
+            tier = rtab.tier_of(name)
+            tally_add(tier, name, src)
+            log_event('收获', '%s ［%s］（卡片监听·%s，置信度 %.2f）'
+                      % (name, rtab.label(tier), SRC_LABEL.get(src, src), sc))
+            try:
+                self.hud.detail = '获得：%s（%s）' % (name, rtab.label(tier))
+            except Exception:
+                pass
+            time.sleep(0.25)
 
 
 def clear_stuck_input():
@@ -3368,10 +3477,46 @@ def src_of(shot):
     return 'fish'
 
 
+# 2026-12-27：按"实际物品"分账（截图：钓鱼账里出现拾取物「珊瑚枝」）。
+# 鱼名表 = GameNavi 139 种鱼里的中文名；非鱼再分 捕捉/赶海 与 拾取。
+_FISH_SET = set(FISH_NAMES)
+_PICK_KW = ('枝', '壳', '木', '花', '菊', '苞', '果', '苹果', '草莓', '萝卜',
+            '叶', '草', '种子', '蘑菇')
+_CREATURE_KW = ('蟹', '虾', '葵', '海星', '海胆', '蛤', '螺', '蛏', '鲍', '章鱼',
+                '鱿', '水母', '虫', '蝶', '蛾', '蜂', '蚁', '甲', '蜻', '蜓', '蝉',
+                '萤', '螳', '蝗', '蚊', '蝇', '虻', '蛛', '蝎', '蜈蚣', '蛙', '蛇',
+                '蜥', '龟', '龙虾', '海菠萝', '海燕', '海菊蛤', '石鳖', '沙蚕',
+                '藤壶', '牡蛎', '青口', '扇贝', '海参', '海马', '海龙')
+
+
+def classify_item_source(text, shot=''):
+    """实际入账账本：fish=钓鱼，catch=捕捉/赶海，pick=拾取。
+    ① 鱼名表命中 → fish（不管是谁触发的）；
+    ② 触发来源是 catch/pick → 沿用；
+    ③ 否则按名字关键词：生物→catch，枝/壳/木/花/果…→pick。
+    示例：珊瑚枝 + 210319.png(钓鱼触发) → pick；蓝带荷包鱼 → fish；
+          波纹龙虾/掌头海葵/红天蛾（手动，无触发）→ catch；碎贝壳/碎木 → pick。
+    """
+    n = (text or '').strip()
+    if not n:
+        return src_of(shot) if shot else 'catch'
+    if n in _FISH_SET or rtab.canonical(n) in _FISH_SET:
+        return 'fish'
+    hint = src_of(shot) if shot else ''
+    if hint in ('catch', 'pick'):
+        return hint
+    if any(k in n for k in _CREATURE_KW):
+        return 'catch'
+    if any(k in n for k in _PICK_KW):
+        return 'pick'
+    return 'catch'
+
+
 def tally_add(tier, name, src='fish'):
     name = (name or '').strip()
     if not name:
         return
+    _HARVEST_EVENT_TS[0] = time.time()
     with TALLY_LOCK:
         k = (src, tier, name)
         TALLY[k] = TALLY.get(k, 0) + 1
@@ -4059,6 +4204,7 @@ def main():
     WalkHold(hud).start()
     JumpMonitor(hud).start()
     CatchMonitor(hud, 'catch', acts.find_gold_badge, '捕捉').start()
+    CardWatcher(hud).start()
     GameWatchdog(hud).start()
 
     # CPU 自诊断：每 5 秒看一次，超过 40% 就把"哪个线程在吃"写进 系统.log
