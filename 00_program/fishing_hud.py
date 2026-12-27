@@ -365,6 +365,7 @@ def load_tpl(name):
 TPL_REEL = load_tpl('tpl_reel.png')
 TPL_ROD = load_tpl('tpl_rod_icon.png')
 TPL_HOOK = load_tpl('tpl_bite_hook.png')     # 右下角金圈鱼钩 = 鱼咬钩了
+TPL_HOOK_BADGE = load_tpl('tpl_hook_badge.png')  # 浮标上方鱼钩金圆标（与捕捉徽标同外形，靠中心字形区分）
 # 左侧"获得物品"卡片：拾取卡、上鱼卡各一张，匹配取最高分。
 # 之前是用"白像素数"选帧，海面白浪比卡片白得多（卡片 1.5k / 浪花 14k~25k），
 # 结果经常把浪花送进 OCR —— 60% 的"没认出文字"都是这么来的。
@@ -878,6 +879,11 @@ class CatchMonitor(threading.Thread):
             if not self.hud.on.get(self.action):
                 time.sleep(0.25)
                 continue
+            # 2026-12-27：钓鱼收线中不让捕捉插左键（同一个金徽标 / 同一只鼠标）
+            worker = PICKUP.get('worker')
+            if worker is not None and getattr(worker, 'reeling', False):
+                time.sleep(0.06)
+                continue
             fg = foreground_state()
             if fg == 'self':
                 focus_game()
@@ -931,6 +937,17 @@ class CatchMonitor(threading.Thread):
                         continue
                 except Exception:
                     pass
+                # 2026-12-27：鱼钩金圆标与捕捉/赶海金徽标同外形（金圆 pin 90x97）；
+                # find_gold_badge 对鱼钩标给 0.79，会误点出"碎贝壳/龙虾"卡片并把钓鱼带偏。
+                # 用中心鱼钩字形排除：命中鱼钩标就不点。
+                try:
+                    _gx, _gy = acts.GOLD_BOX[0], acts.GOLD_BOX[1]
+                    _cx = int(pos[0] - _gx); _cy = int(pos[1] - _gy)
+                    _hc = img[max(0, _cy - 50):_cy + 50, max(0, _cx - 46):_cx + 46]
+                    if is_hook_badge(_hc):
+                        continue
+                except Exception:
+                    pass
                 # 左键点徽标（不是 F）：点到图标上才会触发捕捉/赶海。
                 # 2026-12-22：不用 with input_guard() 无限等锁（浇水/砍树占着时会等很久；
                 # 等的时候用户把捕捉关了，拿到锁仍然会点一下）。拿不到锁就下一轮重新识别。
@@ -939,6 +956,9 @@ class CatchMonitor(threading.Thread):
                     continue
                 try:
                     if not self.hud.on.get(self.action) or foreground_state() != 'game':
+                        continue
+                    _w = PICKUP.get('worker')
+                    if _w is not None and getattr(_w, 'reeling', False):
                         continue
                     core.click_at(pos[0], pos[1], tag='捕捉徽标')
                 finally:
@@ -2116,6 +2136,22 @@ BADGE_AREA = (4800, 7200)       # 2560x1440 实测；按 screen.S² 缩放
 BADGE_W = (85, 100)
 BADGE_H = (93, 108)
 _BADGE_DS = 0.5                 # ROI 缩一半再找色块（约 3.8ms）；阈值一起缩
+HOOK_BADGE_TH = 0.80            # 中心 52x52 鱼钩字形（鱼钩 0.99+；捕捉/赶海/堆肥 0.27~0.54）
+
+
+def is_hook_badge(badge):
+    """金圆徽标中心是不是「鱼钩」字形。
+    捕捉/赶海/堆肥金徽标与钓鱼鱼钩标外形相同（金圆 pin ~90x97），整图/金色轮廓模板会互撞。
+    取 90x100 灰度中心 52x52：鱼钩标 0.99+，捕捉/赶海/堆肥 0.27~0.54（2026-12-27 实测）。"""
+    if badge is None or getattr(badge, 'size', 0) == 0 or TPL_HOOK_BADGE is None:
+        return False
+    try:
+        g = cv2.cvtColor(cv2.resize(badge, (90, 100)), cv2.COLOR_BGR2GRAY)
+        t = cv2.cvtColor(cv2.resize(TPL_HOOK_BADGE, (90, 100)), cv2.COLOR_BGR2GRAY)
+        return float(cv2.matchTemplate(g[18:70, 18:70], t[18:70, 18:70],
+                                       cv2.TM_CCOEFF_NORMED)[0][0]) >= HOOK_BADGE_TH
+    except Exception:
+        return False
 
 
 def badge_present(roi):
@@ -2135,9 +2171,20 @@ def badge_present(roi):
         a = int(stats[i, cv2.CC_STAT_AREA])
         w = int(stats[i, cv2.CC_STAT_WIDTH])
         hh = int(stats[i, cv2.CC_STAT_HEIGHT])
-        if (BADGE_AREA[0] * s * s <= a <= BADGE_AREA[1] * s * s
+        if not (BADGE_AREA[0] * s * s <= a <= BADGE_AREA[1] * s * s
                 and BADGE_W[0] * s <= w <= BADGE_W[1] * s
                 and BADGE_H[0] * s <= hh <= BADGE_H[1] * s):
+            continue
+        # 尺寸对上还不够：捕捉/赶海金徽标也是 90x97 金圆 pin。
+        # 2026-12-27：路之屿开了捕捉后，Worker 把蝴蝶徽标当鱼咬钩 → 假"上鱼"。
+        x = int(stats[i, cv2.CC_STAT_LEFT] / _BADGE_DS)
+        y = int(stats[i, cv2.CC_STAT_TOP] / _BADGE_DS)
+        ww = int(w / _BADGE_DS)
+        hhh = int(hh / _BADGE_DS)
+        pad = 4
+        x0 = max(0, x - pad); y0 = max(0, y - pad)
+        x1 = min(roi.shape[1], x + ww + pad); y1 = min(roi.shape[0], y + hhh + pad)
+        if is_hook_badge(roi[y0:y1, x0:x1]):
             return True
     return False
 
@@ -2341,6 +2388,7 @@ class Worker(threading.Thread):
         base_bl = None
         last_clicks = 0
         diag_last = 0.0
+        last_catch_t = 0.0
         armed = True
         clear_frames = 0
         paused = False
@@ -2475,6 +2523,11 @@ class Worker(threading.Thread):
                     armed = True
             else:
                 clear_frames = 0
+            # 2026-12-27：误把别的卡当“上鱼”后 armed=False；若右下角收线轮还亮着，
+            # clear_frames 永远到不了 6 → 一直卡「待命中」（12:01:51~12:02:12 实测 .83~.87 不动）。
+            # 2 秒后强制重新允许进入，不再永久卡死。
+            if (not armed) and last_catch_t and time.time() - last_catch_t >= 2.0:
+                armed = True
             reel_hits = reel_hits + 1 if ((reel or hook) and armed) else 0
             # 咬钩提示（金圈 + 鱼钩图标）本身很特异（沙滩金色只有 0.05、真咬钩 0.23~0.31），
             # 稀有鱼只闪零点几秒，**第一帧命中就直接点**，不再等第二帧确认；
@@ -2491,6 +2544,7 @@ class Worker(threading.Thread):
                 release()
                 self.reeling = False
                 armed = False
+                last_catch_t = time.time()
                 clear_frames = 0
                 idle_frames = 0
                 last_reel = False
@@ -2536,6 +2590,7 @@ class Worker(threading.Thread):
                         release()
                         self.reeling = False
                         armed = False
+                        last_catch_t = time.time()
                         clear_frames = 0
                         self.hud.set(status='收线结束', detail='判断是否上鱼…')
                         if dbg_log:
