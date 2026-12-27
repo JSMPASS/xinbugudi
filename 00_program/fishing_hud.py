@@ -600,7 +600,10 @@ def red_line(img, band=(0.18, 0.70)):
         px = sub[top:top + bh_i, left:left + bw_i][sel]
         r_mean = float(px[:, 2].mean())
         red_mean = float((px[:, 2].astype(np.int16) - np.maximum(px[:, 1], px[:, 0])).mean())
-        if r_mean < 150 or red_mean < 60:
+        # 2026-12-27：11:48 视频里同伴的橙色衣边（x≈0..230, 宽 217~230、area/L≈11~14、
+        # redness 仅 60~61）被当成红线 → 整场只点按不扛杆，鱼跑了。真红线实测
+        # redness 65~123（短红线 65~67，长线 66~110），把下限从 60 抬到 64。
+        if r_mean < 150 or red_mean < 64:
             continue
         if not _contrast_ok(redness, labels, i, top, left, bh_i, bw_i, red_mean):
             continue
