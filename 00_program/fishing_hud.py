@@ -369,34 +369,50 @@ TPL_HOOK_BADGE = load_tpl('tpl_hook_badge.png')  # 浮标上方鱼钩金圆标�
 # 左侧"获得物品"卡片：拾取卡、上鱼卡各一张，匹配取最高分。
 # 之前是用"白像素数"选帧，海面白浪比卡片白得多（卡片 1.5k / 浪花 14k~25k），
 # 结果经常把浪花送进 OCR —— 60% 的"没认出文字"都是这么来的。
-# 卡片只认"文字那一块"（跳过左边的物品图标）。
+# 卡片认文字那一块（2026-12-27 起含图标区：图标无字，OCR 不受影响）。
 # 2026-12-11 实测：卡片外观有四五种（拾取卡、上鱼卡、捕捉卡、黄昏大图标卡……），
 # 模板匹配每加一种就要加一张模板、还要试多个尺度，仍然会漏；而直接对文字区做 OCR：
 #   3 张真卡片全部认出（碎贝壳 / 心鸟蛤 / 裸掌盾牌蟹），11 张空景**一次都没出字**。
 # 卡片文字箱：高度取 136~236 这一档，实测 8 种真卡片（珊瑚枝/黄脚立/裸掌盾牌蟹/
 # 碎贝壳/心鸟蛤/银鲳/遮目鱼/沙丁鱼）全部一次认出，11 张空景全空。
-# 早先"先 A 后 B 认两次"的做法在这里退化成一次：开销减半，效果不变。
-CARD_TEXT_BOX = (110, 136, 490, 236)
+# 2026-12-27：旧框 x 从 110 起，但名字实际从 BL x≈4~78 开始（樱鳟/青鱼/马口鱼…首字被切，
+# OCR 读空或读残）→ 改为整条 BL 宽度；实测 195048「樱鳟」旧框 ''、新框 0.58。
+CARD_TEXT_BOX = (0, 136, 490, 236)
 # OCR 固定误读修正：识别器把「鲳」读成「鱼」。历史 收货日志里 银鲳 出现 5 次、银鱼 0 次，
 # 所以这条映射是安全的；以后发现别的固定误读往这里加。
 OCR_FIX = {"银鱼": "银鲳"}
 CARD_TRIES = 3                          # 最多认 3 次（含触发瞬间那次）
 CARD_GAP = 0.2                          # （保留常量，实际间隔由下面的 0.1 秒轮询控制）
-# 收线途中判断"鱼是不是已经上来了"只看鱼名那一行：真卡片名字在 BL 内 x≈110~230、y≈165~196；
-# 收线时的白色水花/浪花在 x≥250 的右侧 —— 旧流程用整块 BL 会把水花当字，而等图标消失再找卡
-# 又已经太晚（淡水/普通海鱼约 1 秒就出卡）。这里框死名字行，水花帧 002222/001 实测为 0。
-CARD_NAME_BOX = screen.box((120, 795, 290, 860))
+# 收线途中判断"鱼是不是已经上来了"看整条名字带（BL x0..320、y150..215）。
+# 2026-12-27：旧框 x=100..270 切掉第一个字；且"白块≥2 + 白像素≥350"会被角色白衣/雪地误触发
+# （19:48 连续 3 次假上鱼、无卡可 OCR → 统计漏记）。新判据只数紧凑字形块，见下。
+CARD_NAME_BOX = screen.box((20, 795, 340, 860))
 
 
 def card_name_present(img):
-    """收线途中左侧是否已经出现鱼名卡片（真上鱼）。"""
+    """收线途中左侧是否已经出现鱼名卡片（真上鱼）。
+    只认"字大小"的紧凑白块：6<=w<=36, 16<=h<=36, 45<=area<=700，≥2 块且合计面积≥450。
+    （2026-12-27 实测：真 2 字卡 660~974；红帽角色白衣假块 285、雪地/椅子 0~248 → 拒掉）"""
     try:
         x1, y1, x2, y2 = CARD_NAME_BOX
         region = img[y1:y2, x1:x2]
         if region is None or region.size == 0:
             return False
-        gcnt, _area, _box = card_glyphs(region)
-        return gcnt >= 2 and text_pixels(region) >= 350
+        hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
+        v, sat = hsv[:, :, 2], hsv[:, :, 1]
+        mask = ((v > 185) & (sat < 95)).astype(np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+        n, _lab, stats, _cent = cv2.connectedComponentsWithStats(mask, 8)
+        cnt = 0
+        area = 0
+        for i in range(1, n):
+            w = int(stats[i, cv2.CC_STAT_WIDTH])
+            h = int(stats[i, cv2.CC_STAT_HEIGHT])
+            a = int(stats[i, cv2.CC_STAT_AREA])
+            if 6 <= w <= 36 and 16 <= h <= 36 and 45 <= a <= 700:
+                cnt += 1
+                area += a
+        return cnt >= 2 and area >= 450
     except Exception:
         return False
 
