@@ -3646,6 +3646,7 @@ def update_worker(hud):
     """后台线程：比对 SHA → 只下载变化的文件 → 重启。"""
     import shutil
     import urllib.request
+    import urllib.parse
     UPD.update({'running': True, 'done': 0, 'total': 0, 'speed': 0.0,
                 'state': 'check', 'msg': '正在检查远端版本…'})
     try:
@@ -3699,7 +3700,10 @@ def update_worker(hud):
     failed = []
     for p, rel, sz, want_sha in todo:
         try:
-            url = 'https://raw.githubusercontent.com/JSMPASS/xinbugudi/main/' + p
+            # 2026-12-27：00_program/说明.md 是中文文件名；直接拼进 URL 会抛
+            # 'ascii' codec can't encode... → 每次含说明.md 的更新都失败。
+            url = ('https://raw.githubusercontent.com/JSMPASS/xinbugudi/main/'
+                   + urllib.parse.quote(p, safe='/'))
             req = urllib.request.Request(url, headers={'User-Agent': 'pph-updater'})
             with urllib.request.urlopen(req, timeout=30) as r:
                 data = r.read()
@@ -3734,7 +3738,7 @@ def update_worker(hud):
         # 2026-12-22：没全写完就绝不能写新版本号/重启，否则就是「版本号新了、内容还是旧的」
         UPD.update({'running': False, 'state': 'error',
                     'msg': '更新失败：%d/%d 个文件未写入，版本号未改；请重试（%s）'
-                           % (got, len(todo), '；'.join(failed[:2]))})
+                           % (len(todo) - got, len(todo), '；'.join(failed[:2]))})
         return
 
     # 成功后才清理旧 .py（不再存在于远端的），搬到 root\_更新淘汰_<stamp>\
