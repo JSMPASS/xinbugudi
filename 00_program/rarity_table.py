@@ -149,6 +149,8 @@ def canonical(name):
     n = (name or '').strip()
     if not n:
         return n
+    if '丰硕' in n or '奇异' in n:
+        return n
     exact = _match(n, NAME2TIER)
     if exact is not None:
         return n
@@ -158,10 +160,14 @@ def canonical(name):
 
 def tier_of(name):
     """按名字查品质（含自动生成条目；查不到时用编辑距离兜底）。"""
-    hit = _match(name, NAME2TIER)
+    n = (name or '').strip()
+    # 2026-12-28 用户口径：名字里带「丰硕」「奇异」的作物一律紫色。
+    if '丰硕' in n or '奇异' in n:
+        return 'purple'
+    hit = _match(n, NAME2TIER)
     if hit:
         return hit
-    alt, _ = fuzzy_name(name)
+    alt, _ = fuzzy_name(n)
     return NAME2TIER.get(alt, 'unknown') if alt else 'unknown'
 
 
@@ -185,4 +191,3 @@ WHITE += ['碎贝壳', '珊瑚枝', '升天剑凤蝶', '多宝鱼', '大黑鳃�
 for _t, _names in (("gold", GOLD), ("purple", PURPLE), ("white", WHITE)):
     for _n in _names:
         NAME2TIER.setdefault(_n, _t)
-

@@ -16,6 +16,7 @@ import ctypes
 import ctypes.wintypes as wt
 import json
 import os
+import re
 import sys
 import subprocess
 import threading
@@ -382,8 +383,9 @@ CARD_TEXT_BOX = (0, 136, 490, 236)
 # OCR 固定误读修正：识别器把「鲳」读成「鱼」。历史 收货日志里 银鲳 出现 5 次、银鱼 0 次，
 # 所以这条映射是安全的；以后发现别的固定误读往这里加。
 OCR_FIX = {"银鱼": "银鲳", "彩石劈皱": "彩石鳑鲏"}
-CARD_TRIES = 3                          # 最多认 3 次（含触发瞬间那次）
+CARD_TRIES = 3                          # 最多认 3 帧（触发后先连拍，再逐帧 OCR）
 CARD_GAP = 0.2                          # （保留常量，实际间隔由下面的 0.1 秒轮询控制）
+CARD_CAPTURE_DELAYS = (0.35, 0.35, 0.40)  # 触发后 0.35s/0.70s/1.10s 连拍：等滑入动画走完再认
 # 收线途中判断"鱼是不是已经上来了"看整条名字带（BL x0..320、y150..215）。
 # 2026-12-27：旧框 x=100..270 切掉第一个字；且"白块≥2 + 白像素≥350"会被角色白衣/雪地误触发
 # （19:48 连续 3 次假上鱼、无卡可 OCR → 统计漏记）。新判据只数紧凑字形块，见下。
@@ -391,30 +393,49 @@ CARD_NAME_BOX = screen.box((20, 795, 340, 860))
 
 
 def _name_glyph_stats(region):
-    """名字带里"像字"的紧凑白块：6<=w<=36, 16<=h<=36, 45<=area<=700 → (块数, 总面积)。"""
+    """名字带里"像字"的紧凑白块：6<=w<=36, 16<=h<=36, 45<=area<=700 → (块数, 总面积)。
+
+    2026-12-28：只数尺寸不够——草地高光/雪地/石板路也能凑出 2 个白块，害得
+    card_name_present 误报上鱼（105747/105807/105956/110915/111551 都没卡）。
+    再加两条：字块不贴上下边（真字 y≈16~47）；字块周围的底色必须是暗色
+    （真卡名字带底色 V 中位数 55~125；草地/雪地/白衣 127~188）。
+    """
     if region is None or region.size == 0:
         return 0, 0
+    H, W = region.shape[:2]
     hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
-    v, sat = hsv[:, :, 2], hsv[:, :, 1]
+    v, sat = hsv[:, :, 2].astype(np.float32), hsv[:, :, 1].astype(np.float32)
     mask = ((v > 185) & (sat < 95)).astype(np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
     n, _lab, stats, _cent = cv2.connectedComponentsWithStats(mask, 8)
     cnt = 0
     area = 0
     for i in range(1, n):
+        x = int(stats[i, cv2.CC_STAT_LEFT])
+        y = int(stats[i, cv2.CC_STAT_TOP])
         w = int(stats[i, cv2.CC_STAT_WIDTH])
         h = int(stats[i, cv2.CC_STAT_HEIGHT])
         a = int(stats[i, cv2.CC_STAT_AREA])
-        if 6 <= w <= 36 and 16 <= h <= 36 and 45 <= a <= 700:
-            cnt += 1
-            area += a
+        if not (6 <= w <= 36 and 16 <= h <= 36 and 45 <= a <= 700):
+            continue
+        if y <= 4 or y + h >= H - 4:
+            continue
+        rx1, ry1 = max(0, x - 6), max(0, y - 6)
+        rx2, ry2 = min(W, x + w + 6), min(H, y + h + 6)
+        sub_v = v[ry1:ry2, rx1:rx2]
+        sub_m = mask[ry1:ry2, rx1:rx2] > 0
+        ring = sub_v[~sub_m]
+        if ring.size == 0 or float(np.median(ring)) > 145:
+            continue
+        cnt += 1
+        area += a
     return cnt, area
 
 
 def card_name_present(img):
     """收线途中左侧是否已经出现名字卡片。
-    只认"字大小"的紧凑白块：6<=w<=36, 16<=h<=36, 45<=area<=700，≥2 块且合计面积≥450。
-    （2026-12-27 实测：真 2 字卡 660~974；红帽角色白衣假块 285、雪地/椅子 0~248 → 拒掉）"""
+    只认"字大小"的紧凑白块：6<=w<=36, 16<=h<=36, 45<=area<=700；不贴上下边；
+    字块周围是暗色卡片底（V 中位数 <=145）；≥2 块且合计面积≥450。"""
     try:
         x1, y1, x2, y2 = CARD_NAME_BOX
         cnt, area = _name_glyph_stats(img[y1:y2, x1:x2])
@@ -2914,10 +2935,12 @@ def read_harvest_async(img, shot, hud):
                 if snap is not None and snap.size:
                     t, sc = read_card_text(snap)
                     if t:
-                        tally_add(rtab.tier_of(t), rtab.canonical(t),
-                                  classify_item_source(t, shot))
+                        t = normalize_harvest_name(t)
+                        name = rtab.canonical(t)
+                        tally_add(rtab.tier_of(name), name,
+                                  classify_item_source(name, shot))
                         log_event('收获', '%s ［%s］（顺手认出，卡片 %s）'
-                                  % (rtab.canonical(t), rtab.label(rtab.tier_of(t)), shot))
+                                  % (name, rtab.label(rtab.tier_of(name)), shot))
                         return
             except Exception:
                 pass
@@ -2933,21 +2956,12 @@ def read_harvest_async(img, shot, hud):
             prev_band = None
             x1, y1, x2, y2 = BL
             bx1, by1, bx2, by2 = CARD_TEXT_BOX
-            # 触发瞬间那张先认一次（上鱼时卡片正在屏幕上）
-            if snap is not None and snap.shape[0] > by1 + 30 and snap.shape[1] > bx1 + 80:
-                t2, s2 = read_card_text(snap)
-                tries += 1
-                seen.append((tries, snap[by1:by2, bx1:bx2].copy(), t2))
-                if t2:
-                    text, score = t2, s2
-            # 之后按固定节奏再认几次，不再 0.05 秒一次地"盯屏"。
-            # 抓一次 17ms，0.05 秒一轮 = 30% 单核；改成"睡到点再抓一次"后，
-            # 等待期间几乎不占 CPU，只在真正认字那一下抓一帧。
-            # 节奏按实测卡片 1~3 秒内弹出、单次持续约 1~2 秒来排。
-            delays = (0.9, 1.8)
-            for d in delays:
-                if text or tries >= CARD_TRIES:
-                    break
+            # 2026-12-28：触发瞬间的 snap 常是卡片滑入动画中的半张（首字被 BL 左边界切掉），
+            # 而 OCR 一次约 1 秒；旧流程先认 snap 再 sleep 0.9/1.8，等真正重试时卡早没了
+            # （105830/110946 两张真鱼卡就这么丢的）。现在触发后先连拍 3 帧，再逐帧认：
+            # 第一帧通常是滑入完成后的完整卡；失败时后两帧已抓在手里，不再等 OCR 完再抓。
+            frames = []
+            for d in CARD_CAPTURE_DELAYS:
                 time.sleep(d)
                 if foreground_exe().lower() != CONFIG['target_exe'].lower():
                     continue            # 游戏不在前台就别抓，否则会认到桌面文字
@@ -2955,10 +2969,14 @@ def read_harvest_async(img, shot, hud):
                 if box is None:
                     continue
                 try:
-                    crop = core.grab_rect(*box)
+                    frames.append(core.grab_rect(*box))
                 except Exception:
                     break
-                # 和上一次认过的那帧比一下：没变就不必再跑一次 OCR（0.4 秒）
+            if not frames and snap is not None and snap.size:
+                frames.append(snap)
+            for crop in frames:
+                if tries >= CARD_TRIES:
+                    break
                 band = crop[by1:by2, bx1:bx2]
                 if prev_band is not None and prev_band.shape == band.shape:
                     if float(cv2.absdiff(band, prev_band).mean()) < 2.0:
@@ -2969,13 +2987,14 @@ def read_harvest_async(img, shot, hud):
                 seen.append((tries, band.copy(), t2))
                 if t2:
                     text, score = t2, s2
+                    break
         except Exception as e:
             text, score, tries = '', 0.0, 0
             log_event('收获', 'OCR 失败: %s' % e)
             return
         finally:
             _HARVEST_LOCK.release()
-        text = (text or '').strip()
+        text = normalize_harvest_name(text)
         if text:
             # OCR 会把名字读错一两个字（实测：川黎明蟹→胜利黎明蟹、辛贝壳→碎贝壳），
             # 先用编辑距离纠回表里的写法，再查品质；纠错过程写进日志备查。
@@ -2983,6 +3002,7 @@ def read_harvest_async(img, shot, hud):
             if fixed != text:
                 log_event('收获', '名字纠正：%s → %s' % (text, fixed))
                 text = fixed
+            text = normalize_harvest_name(text)
             tier = rtab.tier_of(text)      # 按名字查品质表，不依赖卡片颜色
             # 原来这里还会再跑一次 ocr_lines(best_img, BL)，结果根本没用到，
             # 等于每次拾取/上鱼都做两遍 OCR（一遍就 1.2 秒）—— 已删。
@@ -3053,7 +3073,7 @@ class CardWatcher(threading.Thread):
                 # 触发路径正在/刚刚认过这张卡 → 不重复，等卡片清空后再监听下一张
                 self._handled = True
                 time.sleep(0.22); continue
-            time.sleep(0.22)          # 等卡片滑入稳定
+            time.sleep(0.30)          # 等卡片滑入稳定（0.22 时偶有半张）
             try:
                 bl = core.grab_rect(*BL)
             except Exception:
@@ -3072,9 +3092,19 @@ class CardWatcher(threading.Thread):
                 _HARVEST_LOCK.release()
             self._handled = True      # 每张卡最多尝试一次；消失 3 帧后复位
             if not t:
+                # 不再静默漏掉：没认出字也把整张 BL 卡图存下来并写日志，方便复盘。
+                ts = time.strftime('%H%M%S')
+                try:
+                    d = os.path.join(RUN_DIR, '收获')
+                    os.makedirs(d, exist_ok=True)
+                    cv2.imencode('.png', bl)[1].tofile(
+                        os.path.join(d, 'watch_%s.png' % ts))
+                except Exception:
+                    pass
+                log_event('收获', '卡片监听没认出文字（卡片 watch_%s.png）' % ts)
                 time.sleep(0.25); continue
-            name = rtab.canonical(t)
-            src = classify_item_source(t, 'watch')
+            name = rtab.canonical(normalize_harvest_name(t))
+            src = classify_item_source(name, 'watch')
             if src == 'fish':
                 # 鱼卡由钓鱼路径记账；这里只做兜底，不重复
                 continue
@@ -3477,46 +3507,77 @@ def src_of(shot):
     return 'fish'
 
 
-# 2026-12-27：按"实际物品"分账（截图：钓鱼账里出现拾取物「珊瑚枝」）。
-# 鱼名表 = GameNavi 139 种鱼里的中文名；非鱼再分 捕捉/赶海 与 拾取。
+# 2026-12-28：按"实际物品"分账（用户：草莓蟹是赶海；卷心菜/石英/土豆/小麦/创想卡…是拾取）。
+# 优先级：拾取特例 → 鱼 → 稀有度表里的生物 → 捕捉特例 → 生物关键词 → 拾取关键词 → 默认拾取。
 _FISH_SET = set(FISH_NAMES)
-_PICK_KW = ('枝', '壳', '木', '花', '菊', '苞', '果', '苹果', '草莓', '萝卜',
-            '叶', '草', '种子', '蘑菇')
-_CREATURE_KW = ('蟹', '虾', '葵', '海星', '海胆', '蛤', '螺', '蛏', '鲍', '章鱼',
-                '鱿', '水母', '虫', '蝶', '蛾', '蜂', '蚁', '甲', '蜻', '蜓', '蝉',
-                '萤', '螳', '蝗', '蚊', '蝇', '虻', '蛛', '蝎', '蜈蚣', '蛙', '蛇',
-                '蜥', '龟', '龙虾', '海菠萝', '海燕', '海菊蛤', '石鳖', '沙蚕',
-                '藤壶', '牡蛎', '青口', '扇贝', '海参', '海马', '海龙')
+# 稀有度表里混入了两种拾取物；它们在"生物表"之前先排除。
+_PICK_EXACT = frozenset({'珊瑚枝', '碎贝壳'})
+_CATCH_EXACT = frozenset({'飞流星'})       # 捕虫网抓的，名字里没有虫/蝶字样
+# OCR 常把「枯萎」读成枯菱/枯葵/枝葵，把「卷心菜」读成卷心莱；先归一，同名才能合并。
+_NAME_FIX = (('枯菱', '枯萎'), ('枯葵', '枯萎'), ('枝葵', '枯萎'),
+             ('卷心莱', '卷心菜'), ('甜瓜茧', '甜瓜苗'))
+_PICK_KW = ('枝', '木', '花', '菊', '苞', '果', '苹果', '草莓', '萝卜',
+            '叶', '草', '种子', '蘑菇', '百合', '向日葵', '梅', '桃', '李',
+            '杏', '梨', '葡萄', '莓', '菜', '麦', '豆', '苗', '瓜', '茄',
+            '薯', '葱', '蒜', '椒', '菇', '笋', '玉米', '稻', '谷', '矿',
+            '石', '晶', '钱', '卡', '肥', '果冻', '糖', '镜', '柜')
+_CREATURE_KW = ('蟹', '虾', '海葵', '海星', '海胆', '蛤', '螺', '蛏', '鲍',
+                '章鱼', '鱿', '水母', '虫', '蝶', '蛾', '蜂', '蚁', '甲',
+                '蜻', '蜓', '蝉', '萤', '螳', '蝗', '蚊', '蝇', '虻', '蛛',
+                '蝎', '蜈蚣', '蛙', '蛇', '蜥', '龟', '龙虾', '海菠萝',
+                '海燕', '海菊蛤', '石鳖', '沙蚕', '藤壶', '牡蛎', '青口',
+                '扇贝', '海参', '海马', '海龙', '鼠妇', '马陆', '蜗牛',
+                '守宫', '壁虎', '海鞘', '螯虾', '寄居', '招潮', '梭子',
+                '扇蛤', '贝壳', '贝', '鲎', '玫瑰', '豆娘', '天牛', '吉丁',
+                '锹甲', '独角仙', '仙人掌')
+
+
+def normalize_harvest_name(name):
+    """把 OCR 名字归一到统计用的 key：去空白/零宽字符、去尾部数量、修固定误字。"""
+    s = name or ''
+    s = ''.join(ch for ch in s if ch not in '\u200b\u200c\u200d\ufeff')
+    s = re.sub(r'\s+', '', s)
+    s = re.sub(r'[×xX]\d*$', '', s)
+    for a, b in _NAME_FIX:
+        s = s.replace(a, b)
+    return s.strip()
 
 
 def classify_item_source(text, shot=''):
     """实际入账账本：fish=钓鱼，catch=捕捉/赶海，pick=拾取。
-    ① 鱼名表命中 → fish（不管是谁触发的）；
-    ② 触发来源是 catch/pick → 沿用；
-    ③ 否则按名字关键词：生物→catch，枝/壳/木/花/果…→pick。
-    示例：珊瑚枝 + 210319.png(钓鱼触发) → pick；蓝带荷包鱼 → fish；
-          波纹龙虾/掌头海葵/红天蛾（手动，无触发）→ catch；碎贝壳/碎木 → pick。
+    按名字分，不看触发方式（钓鱼触发到拾取卡也必须进拾取）。
+    ① 拾取特例（珊瑚枝/碎贝壳）→ pick；
+    ② 鱼名表/品质纠错表命中 → fish；
+    ③ 稀有度表里的生物（蟹/虾/虫/蝶/海葵/蛤…）→ catch；
+    ④ 捕捉特例（飞流星）→ catch；
+    ⑤ 生物关键词（海菊蛤/虫/蝶…）→ catch；
+    ⑥ 拾取关键词（菜/麦/豆/苗/花/果/木/石/矿/晶/钱/卡…）→ pick；默认 pick。
     """
-    n = (text or '').strip()
+    n = normalize_harvest_name(text)
     if not n:
-        return src_of(shot) if shot else 'catch'
-    if n in _FISH_SET or rtab.canonical(n) in _FISH_SET:
+        return 'pick'
+    canon = rtab.canonical(n)
+    if n in _PICK_EXACT or canon in _PICK_EXACT:
+        return 'pick'
+    if n in _FISH_SET or canon in _FISH_SET:
         return 'fish'
-    hint = src_of(shot) if shot else ''
-    if hint in ('catch', 'pick'):
-        return hint
+    if n in _CATCH_EXACT:
+        return 'catch'
+    if n in rtab.NAME2TIER or canon in rtab.NAME2TIER:
+        return 'catch'
     if any(k in n for k in _CREATURE_KW):
         return 'catch'
     if any(k in n for k in _PICK_KW):
         return 'pick'
-    return 'catch'
+    return 'pick'
 
 
 def tally_add(tier, name, src='fish'):
-    name = (name or '').strip()
+    name = normalize_harvest_name(name)
     if not name:
         return
-    _HARVEST_EVENT_TS[0] = time.time()
+    # 归一后用统一品质：名字含 丰硕/奇异 → 紫；同名不同写法不会再按 tier 拆成多行。
+    tier = rtab.tier_of(name)
     with TALLY_LOCK:
         k = (src, tier, name)
         TALLY[k] = TALLY.get(k, 0) + 1
