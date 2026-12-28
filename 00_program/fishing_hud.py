@@ -2937,6 +2937,9 @@ def read_harvest_async(img, shot, hud):
                     if t:
                         t = normalize_harvest_name(t)
                         name = rtab.canonical(t)
+                        if is_non_item_name(name):
+                            log_event('收获', '跳过非物品提示：%s' % name)
+                            return
                         tally_add(rtab.tier_of(name), name,
                                   classify_item_source(name, shot))
                         log_event('收获', '%s ［%s］（顺手认出，卡片 %s）'
@@ -3003,6 +3006,10 @@ def read_harvest_async(img, shot, hud):
                 log_event('收获', '名字纠正：%s → %s' % (text, fixed))
                 text = fixed
             text = normalize_harvest_name(text)
+            if is_non_item_name(text):
+                log_event('收获', '跳过非物品提示：%s' % text)
+                hud.detail = '提示弹字（非物品）：%s' % text
+                return
             tier = rtab.tier_of(text)      # 按名字查品质表，不依赖卡片颜色
             # 原来这里还会再跑一次 ocr_lines(best_img, BL)，结果根本没用到，
             # 等于每次拾取/上鱼都做两遍 OCR（一遍就 1.2 秒）—— 已删。
@@ -3104,6 +3111,9 @@ class CardWatcher(threading.Thread):
                 log_event('收获', '卡片监听没认出文字（卡片 watch_%s.png）' % ts)
                 time.sleep(0.25); continue
             name = rtab.canonical(normalize_harvest_name(t))
+            if is_non_item_name(name):
+                log_event('收获', '卡片监听跳过非物品提示：%s' % name)
+                time.sleep(0.25); continue
             src = classify_item_source(name, 'watch')
             if src == 'fish':
                 # 鱼卡由钓鱼路径记账；这里只做兜底，不重复
@@ -3541,6 +3551,12 @@ def normalize_harvest_name(name):
     for a, b in _NAME_FIX:
         s = s.replace(a, b)
     return s.strip()
+
+
+def is_non_item_name(name):
+    """「社交行为+50」「…称号：1满级」这类是提示弹字，不是收获物品，不进统计。"""
+    n = normalize_harvest_name(name)
+    return any(k in n for k in ('社交行为', '称号'))
 
 
 def classify_item_source(text, shot=''):
