@@ -382,7 +382,8 @@ TPL_HOOK_BADGE = load_tpl('tpl_hook_badge.png')  # 浮标上方鱼钩金圆标�
 CARD_TEXT_BOX = (0, 136, 490, 236)
 # OCR 固定误读修正：识别器把「鲳」读成「鱼」。历史 收货日志里 银鲳 出现 5 次、银鱼 0 次，
 # 所以这条映射是安全的；以后发现别的固定误读往这里加。
-OCR_FIX = {"银鱼": "银鲳", "彩石劈皱": "彩石鳑鲏"}
+OCR_FIX = {"银鱼": "银鲳", "彩石劈皱": "彩石鳑鲏", "彩石皱": "彩石鳑鲏",
+           "赤惠": "赤魟", "赤虹": "赤魟", "赤紅": "赤魟", "赤魚": "赤魟"}
 CARD_TRIES = 3                          # 最多认 3 帧（触发后先连拍，再逐帧 OCR）
 CARD_GAP = 0.2                          # （保留常量，实际间隔由下面的 0.1 秒轮询控制）
 CARD_CAPTURE_DELAYS = (0.35, 0.35, 0.40)  # 触发后 0.35s/0.70s/1.10s 连拍：等滑入动画走完再认
@@ -457,6 +458,50 @@ def card_in_bl(bl):
         return cnt >= 2 and area >= 450
     except Exception:
         return False
+
+
+# 2026-12-28：RapidOCR 对少数名字（鳀鱼/赤魟/蟋蟀/虹鳟）稳定读空或读残；
+# 这 4 个名字用真实卡片的白色字形掩膜做模板兜底（阈值 0.80；实测真卡 ≥0.89，其它 ≤0.60）。
+_NAME_TPL_FILES = (
+    ('鳀鱼', 'tpl_name_anchovy.png'),
+    ('赤魟', 'tpl_name_stingray.png'),
+    ('蟋蟀', 'tpl_name_cricket.png'),
+    ('虹鳟', 'tpl_name_rainbowtrout.png'),
+)
+_NAME_TPLS = [None]
+
+
+def match_name_template(crop):
+    """在 BL 裁图的名字带里匹配稀有字形模板，返回 (名字, 分数)；低于 0.80 返回空。"""
+    try:
+        if crop is None or crop.shape[0] < 236 or crop.shape[1] < 320:
+            return '', 0.0
+        if _NAME_TPLS[0] is None:
+            arr = []
+            for nm, fn in _NAME_TPL_FILES:
+                p = os.path.join(TPL_DIR, fn)
+                if not os.path.exists(p):
+                    continue
+                tpl = cv2.imdecode(np.fromfile(p, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+                if tpl is not None and tpl.size:
+                    arr.append((nm, tpl))
+            _NAME_TPLS[0] = arr
+        if not _NAME_TPLS[0]:
+            return '', 0.0
+        band = crop[136:236, 0:320]
+        hsv = cv2.cvtColor(band, cv2.COLOR_BGR2HSV)
+        mask = ((hsv[:, :, 2] > 185) & (hsv[:, :, 1] < 95)).astype(np.uint8) * 255
+        best_nm, best_sc = '', 0.0
+        for nm, tpl in _NAME_TPLS[0]:
+            if mask.shape[0] < tpl.shape[0] or mask.shape[1] < tpl.shape[1]:
+                continue
+            res = cv2.matchTemplate(mask, tpl, cv2.TM_CCOEFF_NORMED)
+            _mn, mx, _mnl, _ml = cv2.minMaxLoc(res)
+            if mx > best_sc:
+                best_sc, best_nm = float(mx), nm
+        return (best_nm, best_sc) if best_sc >= 0.80 else ('', best_sc)
+    except Exception:
+        return '', 0.0
 
 
 def corner_score(img, tpl):
@@ -2315,10 +2360,13 @@ class Worker(threading.Thread):
             r = bl_ratio(base, cur)
             # 卡片判据：左侧出现"白色文字量"最多的那一帧才是卡片帧。
             # 只按"变化最大"挑帧会挑到云/水波变化的帧（实测存下来是沙地）。
-            _x1, _y1, _x2, _y2 = BL
-            region = im[_y1:_y2, _x1:_x2]           # 必须用彩色原图区域，cur 是灰度
+            # 2026-12-28：只盯名字带（CARD_NAME_BOX），不再看整块 BL ——
+            # 钓鱼时左上角常驻「V 点击切换材料」提示，整块 BL 会把提示白字当成鱼名卡
+            # （14:40:34 的 144034 就是这样误报上鱼，其实没有卡）。
+            cx1, cy1, cx2, cy2 = CARD_NAME_BOX
+            region = im[cy1:cy2, cx1:cx2]
             w = text_pixels(region)
-            gcnt, _garea, _gbox = card_glyphs(region)
+            gcnt, garea = _name_glyph_stats(region)
             if w > getattr(self, '_best_text', 0) or r > best or gcnt > getattr(self, '_best_glyph', 0):
                 if w > getattr(self, '_best_text', 0):
                     self._best_text = w
@@ -2353,7 +2401,12 @@ class Worker(threading.Thread):
         # 真上鱼的白字量是 1779 / 2171，所以以白字为主；变化比只在白字也有一点时才作补充。
         # 卡片白字 = 20~40px 高的字块（卡片上通常 3~4 个）；草地小花/沙滩白点只有 0~1 个。
         # 实测草地三朵小花 421 个白像素、和两字卡几乎一样多，光看白像素总量分不开。
-        caught = glyph >= 2 and (txt >= 350 or (best >= CATCH_TH and txt >= 120))
+        try:
+            cx1, cy1, cx2, cy2 = CARD_NAME_BOX
+            gf, af = _name_glyph_stats(best_frame[cy1:cy2, cx1:cx2]) if best_frame is not None else (0, 0)
+        except Exception:
+            gf, af = 0, 0
+        caught = gf >= 2 and af >= 450
         return caught, best, txt
 
     def reel_data(self, img):
@@ -2879,6 +2932,12 @@ def read_card_text(crop):
                     t = (t2 or '').strip()
                     sc = sc2 if t else sc
         t = OCR_FIX.get(t, t)
+        # 少数名字 OCR 稳定读空/读残（鳀鱼/赤魟/蟋蟀/虹鳟）：用名字字形模板兜底。
+        # 只在 OCR 为空或认出来是未知名字时兜底，避免覆盖正常识别结果。
+        if not t or rtab.tier_of(normalize_harvest_name(t)) == 'unknown':
+            mt, msc = match_name_template(crop)
+            if mt:
+                t, sc = mt, max(float(sc or 0.0), float(msc))
         return t, float(sc or 0.0)
     except Exception:
         return '', 0.0
@@ -3520,12 +3579,27 @@ def src_of(shot):
 # 2026-12-28：按"实际物品"分账（用户：草莓蟹是赶海；卷心菜/石英/土豆/小麦/创想卡…是拾取）。
 # 优先级：拾取特例 → 鱼 → 稀有度表里的生物 → 捕捉特例 → 生物关键词 → 拾取关键词 → 默认拾取。
 _FISH_SET = set(FISH_NAMES)
+# 鱼名不只来自 FISH_NAMES：品质表里还留着 OCR 旧写法/截断名（彩石劈皱、鲑鱼、赤惠…），
+# 以及带「鱼/鲑/鳟/魟/鳅/鲆/鳎…」的鱼名。这些一律进钓鱼，不能被品质表判成捕捉/赶海。
+_FISH_CHARS = ('鱼', '鲑', '鳟', '鲆', '鳅', '鳝', '鲀', '鲷', '鳐', '魟',
+               '鳇', '鲟', '鲈', '鲤', '鲫', '鲢', '鳙', '鲨', '鳕', '鱂',
+               '鲳', '鲮', '鲇', '鲶', '鳗', '鳎', '鰟', '鮍', '鳜', '鳊',
+               '鲂', '鲻', '鲼', '鳡')
+_FISH_ALIASES = frozenset({
+    '彩石劈皱', '鲑鱼', '赤惠', '赤虹', '赤紅', '赤魚', '亚东鲑', '多鳞沙粒红',
+    '孔雀鲆', '松毯鱼', '角扳机', '虎河', '花尾燕', '黑斑条尾', '豹纹',
+    '角鳎', '豹鳎', '翻车', '黄金', '黑珍珠', '彩虹', '青竹鱼', '香拟花脂',
+    '暴君银板', '鞭尾', '小盾鐘',
+    '彩虹雷龙', '斑腰单孔', '电光毒药灯', '金球', '雪丽旗', '真多棘鳞',
+})
 # 稀有度表里混入了两种拾取物；它们在"生物表"之前先排除。
 _PICK_EXACT = frozenset({'珊瑚枝', '碎贝壳'})
-_CATCH_EXACT = frozenset({'飞流星'})       # 捕虫网抓的，名字里没有虫/蝶字样
+_CATCH_EXACT = frozenset({'飞流星', '蟋蟀'})  # 捕虫网抓的，名字里没有虫/蝶字样
 # OCR 常把「枯萎」读成枯菱/枯葵/枝葵，把「卷心菜」读成卷心莱；先归一，同名才能合并。
 _NAME_FIX = (('枯菱', '枯萎'), ('枯葵', '枯萎'), ('枝葵', '枯萎'),
-             ('卷心莱', '卷心菜'), ('甜瓜茧', '甜瓜苗'))
+             ('卷心莱', '卷心菜'), ('甜瓜茧', '甜瓜苗'),
+             ('彩石皱', '彩石鳑鲏'), ('彩石劈皱', '彩石鳑鲏'),
+             ('赤惠', '赤魟'), ('赤虹', '赤魟'), ('赤紅', '赤魟'), ('赤魚', '赤魟'))
 _PICK_KW = ('枝', '木', '花', '菊', '苞', '果', '苹果', '草莓', '萝卜',
             '叶', '草', '种子', '蘑菇', '百合', '向日葵', '梅', '桃', '李',
             '杏', '梨', '葡萄', '莓', '菜', '麦', '豆', '苗', '瓜', '茄',
@@ -3559,6 +3633,15 @@ def is_non_item_name(name):
     return any(k in n for k in ('社交行为', '称号'))
 
 
+def _is_fish_name(n):
+    if not n:
+        return False
+    if any(k in n for k in ('章鱼', '鱿鱼', '墨鱼')):
+        return False
+    return (n in _FISH_SET or n in _FISH_ALIASES
+            or any(ch in n for ch in _FISH_CHARS))
+
+
 def classify_item_source(text, shot=''):
     """实际入账账本：fish=钓鱼，catch=捕捉/赶海，pick=拾取。
     按名字分，不看触发方式（钓鱼触发到拾取卡也必须进拾取）。
@@ -3575,7 +3658,7 @@ def classify_item_source(text, shot=''):
     canon = rtab.canonical(n)
     if n in _PICK_EXACT or canon in _PICK_EXACT:
         return 'pick'
-    if n in _FISH_SET or canon in _FISH_SET:
+    if _is_fish_name(n) or _is_fish_name(canon):
         return 'fish'
     if n in _CATCH_EXACT:
         return 'catch'
