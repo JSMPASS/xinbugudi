@@ -3621,6 +3621,7 @@ def normalize_harvest_name(name):
     s = name or ''
     s = ''.join(ch for ch in s if ch not in '\u200b\u200c\u200d\ufeff')
     s = re.sub(r'\s+', '', s)
+    s = re.sub(r'^\d+(?=[\u4e00-\u9fff])', '', s)   # OCR 偶发在名字前多带数字（333马口鱼）
     s = re.sub(r'[×xX]\d*$', '', s)
     for a, b in _NAME_FIX:
         s = s.replace(a, b)
